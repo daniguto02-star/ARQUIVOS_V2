@@ -2,43 +2,65 @@ package com.dani.arquivos
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.pdf.PdfRenderer
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.provider.Settings
 import android.webkit.MimeTypeMap
+import android.widget.MediaController
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -80,6 +102,7 @@ fun AppArquivos() {
     val raizInterna = Environment.getExternalStorageDirectory()
 
     var pastaAtual by remember { mutableStateOf<File?>(null) }
+    var arquivoAberto by remember { mutableStateOf<File?>(null) }
     var colunasGrade by remember { mutableIntStateOf(5) }
     var filtroExtensoes by remember { mutableStateOf<Set<String>?>(null) }
     var tituloFiltro by remember { mutableStateOf<String?>(null) }
@@ -87,19 +110,22 @@ fun AppArquivos() {
     val espaco = remember { obterEspacoArmazenamento() }
 
     val voltarUmNivel: () -> Unit = {
-        val atual = pastaAtual
-        val pai = atual?.parentFile
-        if (filtroExtensoes != null || atual == null || atual == raizInterna || pai == null) {
-            filtroExtensoes = null
-            tituloFiltro = null
-            pastaAtual = null
+        if (arquivoAberto != null) {
+            arquivoAberto = null
         } else {
-            pastaAtual = pai
+            val atual = pastaAtual
+            val pai = atual?.parentFile
+            if (filtroExtensoes != null || atual == null || atual == raizInterna || pai == null) {
+                filtroExtensoes = null
+                tituloFiltro = null
+                pastaAtual = null
+            } else {
+                pastaAtual = pai
+            }
         }
     }
 
-    // Intercepta o botão/gesto de voltar do Android enquanto não estiver na tela inicial
-    BackHandler(enabled = pastaAtual != null) {
+    BackHandler(enabled = arquivoAberto != null || pastaAtual != null) {
         voltarUmNivel()
     }
 
@@ -110,70 +136,559 @@ fun AppArquivos() {
             .navigationBarsPadding(),
         color = Color(0xFF0A0A0C)
     ) {
-        if (pastaAtual == null) {
-            TelaInicial(
-                espacoUsadoGb = espaco.first,
-                espacoTotalGb = espaco.second,
-                onAbrirArmazenamentoInterno = {
-                    filtroExtensoes = null
-                    tituloFiltro = null
-                    pastaAtual = raizInterna
-                },
-                onAbrirCategoria = { cat ->
-                    when (cat) {
-                        CategoriaItem.DOWNLOADS -> {
-                            filtroExtensoes = null
-                            tituloFiltro = "Downloads"
-                            pastaAtual = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        when {
+            arquivoAberto != null -> {
+                TelaVisualizadorInterno(
+                    arquivo = arquivoAberto!!,
+                    onFechar = { arquivoAberto = null },
+                    onAbrirExterno = { abrirArquivoExterno(context, arquivoAberto!!) }
+                )
+            }
+            pastaAtual == null -> {
+                TelaInicial(
+                    espacoUsadoGb = espaco.first,
+                    espacoTotalGb = espaco.second,
+                    onAbrirArmazenamentoInterno = {
+                        filtroExtensoes = null
+                        tituloFiltro = null
+                        pastaAtual = raizInterna
+                    },
+                    onAbrirCategoria = { cat ->
+                        when (cat) {
+                            CategoriaItem.DOWNLOADS -> {
+                                filtroExtensoes = null
+                                tituloFiltro = "Downloads"
+                                pastaAtual = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                            }
+                            CategoriaItem.DOCS -> {
+                                filtroExtensoes = setOf("pdf", "doc", "docx", "txt", "xls", "xlsx", "ppt", "pptx", "epub", "csv", "md", "json", "xml")
+                                tituloFiltro = "Docs"
+                                pastaAtual = raizInterna
+                            }
+                            CategoriaItem.IMAGENS -> {
+                                filtroExtensoes = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic")
+                                tituloFiltro = "Imagens"
+                                pastaAtual = raizInterna
+                            }
+                            CategoriaItem.AUDIO -> {
+                                filtroExtensoes = setOf("mp3", "wav", "ogg", "m4a", "flac", "aac", "opus")
+                                tituloFiltro = "Áudio"
+                                pastaAtual = raizInterna
+                            }
+                            CategoriaItem.VIDEOS -> {
+                                filtroExtensoes = setOf("mp4", "mkv", "avi", "mov", "3gp", "webm", "m4v")
+                                tituloFiltro = "Vídeos"
+                                pastaAtual = raizInterna
+                            }
+                            CategoriaItem.APK -> {
+                                filtroExtensoes = setOf("apk", "apks", "xapk")
+                                tituloFiltro = "Instalar arquivos"
+                                pastaAtual = raizInterna
+                            }
                         }
-                        CategoriaItem.DOCS -> {
-                            filtroExtensoes = setOf("pdf", "doc", "docx", "txt", "xls", "xlsx", "ppt", "pptx", "epub", "csv")
-                            tituloFiltro = "Docs"
-                            pastaAtual = raizInterna
+                    },
+                    onAbrirGoogleDrive = { abrirGoogleDrive(context) },
+                    onPedirPermissaoTotal = { pedirPermissaoManageStorage(context) }
+                )
+            }
+            else -> {
+                TelaExplorador(
+                    pastaAtual = pastaAtual!!,
+                    tituloPersonalizado = tituloFiltro,
+                    extensoesFiltro = filtroExtensoes,
+                    colunas = colunasGrade,
+                    onAlterarColunas = { novasColunas -> colunasGrade = novasColunas },
+                    onNavegarPasta = { destino ->
+                        filtroExtensoes = null
+                        tituloFiltro = null
+                        pastaAtual = destino
+                    },
+                    onAbrirArquivo = { arquivo ->
+                        val ext = arquivo.extension.lowercase()
+                        if (ext == "apk") {
+                            instalarApk(context, arquivo)
+                        } else {
+                            arquivoAberto = arquivo
                         }
-                        CategoriaItem.IMAGENS -> {
-                            filtroExtensoes = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic")
-                            tituloFiltro = "Imagens"
-                            pastaAtual = raizInterna
+                    },
+                    onVoltar = voltarUmNivel
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun TelaVisualizadorInterno(
+    arquivo: File,
+    onFechar: () -> Unit,
+    onAbrirExterno: () -> Unit
+) {
+    val ext = arquivo.extension.lowercase()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0A0A0C))
+    ) {
+        // Barra superior do visualizador interno
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF141418))
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onFechar) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Voltar",
+                    tint = Color.White
+                )
+            }
+            Text(
+                text = arquivo.name,
+                color = Color.White,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(onClick = onAbrirExterno) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                    contentDescription = "Abrir fora",
+                    tint = Color(0xFF90CAF9)
+                )
+            }
+        }
+
+        // Conteúdo de acordo com o tipo do arquivo
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .weight(1f),
+            contentAlignment = Alignment.Center
+        ) {
+            when (ext) {
+                "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic" -> {
+                    VisualizadorImagem(arquivo)
+                }
+                "mp4", "mkv", "avi", "mov", "3gp", "webm", "m4v" -> {
+                    ReprodutorVideo(arquivo)
+                }
+                "mp3", "wav", "ogg", "m4a", "flac", "aac", "opus" -> {
+                    ReprodutorAudio(arquivo)
+                }
+                "pdf" -> {
+                    VisualizadorPdf(arquivo)
+                }
+                "txt", "md", "json", "xml", "csv", "log", "kt", "java", "py", "html", "css", "js", "ini", "cfg" -> {
+                    VisualizadorTexto(arquivo)
+                }
+                else -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(24.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.InsertDriveFile,
+                            contentDescription = null,
+                            tint = Color(0xFF90CAF9),
+                            modifier = Modifier.size(64.dp)
+                        )
+                        Text(
+                            text = arquivo.name,
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = "Tamanho: ${formatarTamanho(arquivo.length())}",
+                            color = Color(0xFF9E9EA8),
+                            fontSize = 13.sp
+                        )
+                        Button(
+                            onClick = onAbrirExterno,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A34))
+                        ) {
+                            Text("Abrir com outro aplicativo", color = Color.White)
                         }
-                        CategoriaItem.AUDIO -> {
-                            filtroExtensoes = setOf("mp3", "wav", "ogg", "m4a", "flac", "aac", "opus")
-                            tituloFiltro = "Áudio"
-                            pastaAtual = raizInterna
-                        }
-                        CategoriaItem.VIDEOS -> {
-                            filtroExtensoes = setOf("mp4", "mkv", "avi", "mov", "3gp", "webm", "m4v")
-                            tituloFiltro = "Vídeos"
-                            pastaAtual = raizInterna
-                        }
-                        CategoriaItem.APK -> {
-                            filtroExtensoes = setOf("apk", "apks", "xapk")
-                            tituloFiltro = "Instalar arquivos"
-                            pastaAtual = raizInterna
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun VisualizadorImagem(arquivo: File) {
+    var bitmap by remember(arquivo) { mutableStateOf<Bitmap?>(null) }
+    var scale by remember(arquivo) { mutableFloatStateOf(1f) }
+    var offset by remember(arquivo) { mutableStateOf(Offset.Zero) }
+
+    LaunchedEffect(arquivo) {
+        bitmap = withContext(Dispatchers.IO) {
+            try {
+                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(arquivo.absolutePath, options)
+                var sample = 1
+                while (options.outWidth / sample > 2048 || options.outHeight / sample > 2048) {
+                    sample *= 2
+                }
+                val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sample }
+                BitmapFactory.decodeFile(arquivo.absolutePath, decodeOptions)
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    if (bitmap == null) {
+        CircularProgressIndicator(color = Color(0xFF64B5F6))
+    } else {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        scale = (scale * zoom).coerceIn(1f, 5f)
+                        offset = if (scale > 1f) {
+                            Offset(offset.x + pan.x, offset.y + pan.y)
+                        } else {
+                            Offset.Zero
                         }
                     }
                 },
-                onAbrirGoogleDrive = { abrirGoogleDrive(context) },
-                onPedirPermissaoTotal = { pedirPermissaoManageStorage(context) }
-            )
-        } else {
-            TelaExplorador(
-                pastaAtual = pastaAtual!!,
-                tituloPersonalizado = tituloFiltro,
-                extensoesFiltro = filtroExtensoes,
-                colunas = colunasGrade,
-                onAlterarColunas = { novasColunas -> colunasGrade = novasColunas },
-                onNavegarPasta = { destino ->
-                    filtroExtensoes = null
-                    tituloFiltro = null
-                    pastaAtual = destino
-                },
-                onAbrirArquivo = { arquivo ->
-                    abrirArquivoLocal(context, arquivo)
-                },
-                onVoltar = voltarUmNivel
+            contentAlignment = Alignment.Center
+        ) {
+            Image(
+                bitmap = bitmap!!.asImageBitmap(),
+                contentDescription = arquivo.name,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = offset.x,
+                        translationY = offset.y
+                    )
             )
         }
+    }
+}
+
+@Composable
+fun ReprodutorVideo(arquivo: File) {
+    AndroidView(
+        factory = { ctx ->
+            VideoView(ctx).apply {
+                val controller = MediaController(ctx)
+                controller.setAnchorView(this)
+                setMediaController(controller)
+                setVideoURI(Uri.fromFile(arquivo))
+                setOnPreparedListener { mp ->
+                    mp.isLooping = false
+                    start()
+                }
+            }
+        },
+        modifier = Modifier.fillMaxSize()
+    )
+}
+
+@Composable
+fun ReprodutorAudio(arquivo: File) {
+    var tocando by remember { mutableStateOf(false) }
+    var posicaoMs by remember { mutableIntStateOf(0) }
+    var duracaoMs by remember { mutableIntStateOf(1) }
+
+    val player = remember(arquivo) {
+        MediaPlayer().apply {
+            try {
+                setDataSource(arquivo.absolutePath)
+                prepare()
+                duracaoMs = duration.coerceAtLeast(1)
+                start()
+                tocando = true
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    DisposableEffect(player) {
+        player.setOnCompletionListener {
+            tocando = false
+            posicaoMs = 0
+        }
+        onDispose {
+            try {
+                if (player.isPlaying) player.stop()
+                player.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    LaunchedEffect(tocando) {
+        while (tocando) {
+            try {
+                posicaoMs = player.currentPosition
+            } catch (_: Exception) {
+            }
+            delay(300)
+        }
+    }
+
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1E)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(24.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(88.dp)
+                    .background(Color(0xFF21263B), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MusicNote,
+                    contentDescription = null,
+                    tint = Color(0xFF7986CB),
+                    modifier = Modifier.size(44.dp)
+                )
+            }
+
+            Text(
+                text = arquivo.nameWithoutExtension,
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Slider(
+                value = posicaoMs.toFloat().coerceIn(0f, duracaoMs.toFloat()),
+                onValueChange = { novoValor ->
+                    posicaoMs = novoValor.toInt()
+                    try {
+                        player.seekTo(posicaoMs)
+                    } catch (_: Exception) {
+                    }
+                },
+                valueRange = 0f..duracaoMs.toFloat(),
+                colors = SliderDefaults.colors(
+                    thumbColor = Color(0xFF7986CB),
+                    activeTrackColor = Color(0xFF7986CB)
+                )
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(formatarTempo(posicaoMs), color = Color(0xFF9E9EA8), fontSize = 12.sp)
+                Text(formatarTempo(duracaoMs), color = Color(0xFF9E9EA8), fontSize = 12.sp)
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = {
+                    val destino = (posicaoMs - 10_000).coerceAtLeast(0)
+                    player.seekTo(destino)
+                    posicaoMs = destino
+                }) {
+                    Icon(Icons.Rounded.Replay10, contentDescription = "-10s", tint = Color.White, modifier = Modifier.size(32.dp))
+                }
+
+                FilledIconButton(
+                    onClick = {
+                        if (player.isPlaying) {
+                            player.pause()
+                            tocando = false
+                        } else {
+                            player.start()
+                            tocando = true
+                        }
+                    },
+                    modifier = Modifier.size(64.dp),
+                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = Color(0xFF7986CB))
+                ) {
+                    Icon(
+                        imageVector = if (tocando) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = "Play/Pause",
+                        tint = Color.White,
+                        modifier = Modifier.size(36.dp)
+                    )
+                }
+
+                IconButton(onClick = {
+                    val destino = (posicaoMs + 10_000).coerceAtMost(duracaoMs)
+                    player.seekTo(destino)
+                    posicaoMs = destino
+                }) {
+                    Icon(Icons.Rounded.Forward10, contentDescription = "+10s", tint = Color.White, modifier = Modifier.size(32.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun VisualizadorPdf(arquivo: File) {
+    var paginaAtual by remember(arquivo) { mutableIntStateOf(0) }
+    var totalPaginas by remember(arquivo) { mutableIntStateOf(0) }
+    var bitmapPagina by remember(arquivo) { mutableStateOf<Bitmap?>(null) }
+    var scale by remember(arquivo) { mutableFloatStateOf(1f) }
+    var offset by remember(arquivo) { mutableStateOf(Offset.Zero) }
+
+    LaunchedEffect(arquivo, paginaAtual) {
+        scale = 1f
+        offset = Offset.Zero
+        withContext(Dispatchers.IO) {
+            try {
+                val pfd = ParcelFileDescriptor.open(arquivo, ParcelFileDescriptor.MODE_READ_ONLY)
+                val renderer = PdfRenderer(pfd)
+                totalPaginas = renderer.pageCount
+                if (totalPaginas > 0) {
+                    val index = paginaAtual.coerceIn(0, totalPaginas - 1)
+                    val page = renderer.openPage(index)
+                    val bmp = Bitmap.createBitmap(page.width * 2, page.height * 2, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(android.graphics.Color.WHITE)
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    page.close()
+                    bitmapPagina = bmp
+                }
+                renderer.close()
+                pfd.close()
+            } catch (_: Exception) {
+                bitmapPagina = null
+            }
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .pointerInput(paginaAtual) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        scale = (scale * zoom).coerceIn(1f, 4f)
+                        offset = if (scale > 1f) {
+                            Offset(offset.x + pan.x, offset.y + pan.y)
+                        } else {
+                            Offset.Zero
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            if (bitmapPagina != null) {
+                Image(
+                    bitmap = bitmapPagina!!.asImageBitmap(),
+                    contentDescription = "Página ${paginaAtual + 1}",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(8.dp)
+                        .graphicsLayer(
+                            scaleX = scale,
+                            scaleY = scale,
+                            translationX = offset.x,
+                            translationY = offset.y
+                        )
+                )
+            } else {
+                CircularProgressIndicator(color = Color(0xFFFFB74D))
+            }
+        }
+
+        if (totalPaginas > 0) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF141418))
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = { if (paginaAtual > 0) paginaAtual-- },
+                    enabled = paginaAtual > 0
+                ) {
+                    Text("Anterior", color = if (paginaAtual > 0) Color.White else Color.Gray)
+                }
+
+                Text(
+                    text = "Página ${paginaAtual + 1} de $totalPaginas",
+                    color = Color(0xFFFFB74D),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                TextButton(
+                    onClick = { if (paginaAtual < totalPaginas - 1) paginaAtual++ },
+                    enabled = paginaAtual < totalPaginas - 1
+                ) {
+                    Text("Próxima", color = if (paginaAtual < totalPaginas - 1) Color.White else Color.Gray)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun VisualizadorTexto(arquivo: File) {
+    var texto by remember(arquivo) { mutableStateOf("Carregando...") }
+
+    LaunchedEffect(arquivo) {
+        texto = withContext(Dispatchers.IO) {
+            try {
+                if (arquivo.length() > 1024 * 1024) {
+                    arquivo.bufferedReader().use { reader ->
+                        val buffer = CharArray(100_000)
+                        val lidos = reader.read(buffer)
+                        if (lidos > 0) String(buffer, 0, lidos) + "\n\n... (arquivo grande truncado)" else ""
+                    }
+                } else {
+                    arquivo.readText()
+                }
+            } catch (e: Exception) {
+                "Erro ao ler texto: ${e.message}"
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        contentAlignment = Alignment.TopStart
+    ) {
+        Text(
+            text = texto,
+            color = Color(0xFFE4E4EC),
+            fontSize = 14.sp,
+            fontFamily = FontFamily.Monospace,
+            lineHeight = 20.sp
+        )
     }
 }
 
@@ -550,6 +1065,7 @@ private fun iconeParaArquivo(file: File): ImageVector {
         "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic" -> Icons.Rounded.Image
         "mp4", "mkv", "avi", "mov", "3gp", "webm", "m4v" -> Icons.Rounded.PlayCircle
         "mp3", "wav", "ogg", "m4a", "flac", "aac", "opus" -> Icons.Rounded.MusicNote
+        "pdf" -> Icons.Rounded.PictureAsPdf
         "apk", "apks", "xapk" -> Icons.Rounded.Android
         else -> Icons.Rounded.InsertDriveFile
     }
@@ -560,6 +1076,7 @@ private fun corParaArquivo(file: File): Color {
         "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic" -> Color(0xFFF06292)
         "mp4", "mkv", "avi", "mov", "3gp", "webm", "m4v" -> Color(0xFFBA68C8)
         "mp3", "wav", "ogg", "m4a", "flac", "aac", "opus" -> Color(0xFF7986CB)
+        "pdf" -> Color(0xFFFF8A65)
         "apk", "apks", "xapk" -> Color(0xFF81C784)
         else -> Color(0xFF90CAF9)
     }
@@ -574,7 +1091,6 @@ private fun listarItens(pasta: File, extensoesFiltro: Set<String>?): List<File> 
             .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() })
     }
 
-    // Busca recursiva em todo o armazenamento para categorias (Vídeos, Imagens, Áudio, Docs, APKs)
     val encontrados = mutableListOf<File>()
     fun varrer(dir: File, profundidade: Int) {
         if (profundidade > 6) return
@@ -594,25 +1110,58 @@ private fun listarItens(pasta: File, extensoesFiltro: Set<String>?): List<File> 
     return encontrados.sortedByDescending { it.lastModified() }
 }
 
-private fun abrirArquivoLocal(context: Context, arquivo: File) {
+private fun instalarApk(context: Context, arquivo: File) {
     try {
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.provider",
-            arquivo
-        )
-        val extensao = arquivo.extension.lowercase()
-        val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extensao) ?: "*/*"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                data = Uri.parse("package:${context.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            Toast.makeText(context, "Ative 'Permitir desta fonte' para instalar APKs", Toast.LENGTH_LONG).show()
+            context.startActivity(permIntent)
+            return
+        }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", arquivo)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        Toast.makeText(context, "Não foi possível iniciar o instalador para ${arquivo.name}", Toast.LENGTH_SHORT).show()
+    }
+}
 
+private fun abrirArquivoExterno(context: Context, arquivo: File) {
+    try {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", arquivo)
+        val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(arquivo.extension.lowercase()) ?: "*/*"
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mimeType)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(Intent.createChooser(intent, "Abrir com"))
-    } catch (e: Exception) {
-        Toast.makeText(context, "Não foi possível abrir: ${arquivo.name}", Toast.LENGTH_SHORT).show()
+    } catch (_: Exception) {
+        Toast.makeText(context, "Nenhum app encontrado para ${arquivo.name}", Toast.LENGTH_SHORT).show()
     }
+}
+
+private fun formatarTempo(ms: Int): String {
+    val totalSeg = (ms / 1000).coerceAtLeast(0)
+    val min = totalSeg / 60
+    val seg = totalSeg % 60
+    return "%02d:%02d".format(min, seg)
+}
+
+private fun formatarTamanho(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024) return "%.1f KB".format(kb)
+    val mb = kb / 1024.0
+    if (mb < 1024) return "%.1f MB".format(mb)
+    return "%.2f GB".format(mb / 1024.0)
 }
 
 private fun obterEspacoArmazenamento(): Pair<Float, Float> {
