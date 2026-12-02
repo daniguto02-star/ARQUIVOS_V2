@@ -8,7 +8,10 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
 import android.provider.Settings
+import android.webkit.MimeTypeMap
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,6 +38,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -82,8 +86,28 @@ fun AppArquivos() {
 
     val espaco = remember { obterEspacoArmazenamento() }
 
+    val voltarUmNivel: () -> Unit = {
+        val atual = pastaAtual
+        val pai = atual?.parentFile
+        if (filtroExtensoes != null || atual == null || atual == raizInterna || pai == null) {
+            filtroExtensoes = null
+            tituloFiltro = null
+            pastaAtual = null
+        } else {
+            pastaAtual = pai
+        }
+    }
+
+    // Intercepta o botão/gesto de voltar do Android enquanto não estiver na tela inicial
+    BackHandler(enabled = pastaAtual != null) {
+        voltarUmNivel()
+    }
+
     Surface(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding(),
         color = Color(0xFF0A0A0C)
     ) {
         if (pastaAtual == null) {
@@ -103,27 +127,27 @@ fun AppArquivos() {
                             pastaAtual = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                         }
                         CategoriaItem.DOCS -> {
-                            filtroExtensoes = setOf("pdf", "doc", "docx", "txt", "xls", "xlsx", "ppt", "pptx", "epub")
+                            filtroExtensoes = setOf("pdf", "doc", "docx", "txt", "xls", "xlsx", "ppt", "pptx", "epub", "csv")
                             tituloFiltro = "Docs"
                             pastaAtual = raizInterna
                         }
                         CategoriaItem.IMAGENS -> {
-                            filtroExtensoes = setOf("jpg", "jpeg", "png", "webp", "gif")
+                            filtroExtensoes = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic")
                             tituloFiltro = "Imagens"
-                            pastaAtual = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                            pastaAtual = raizInterna
                         }
                         CategoriaItem.AUDIO -> {
-                            filtroExtensoes = setOf("mp3", "wav", "ogg", "m4a", "flac")
+                            filtroExtensoes = setOf("mp3", "wav", "ogg", "m4a", "flac", "aac", "opus")
                             tituloFiltro = "Áudio"
-                            pastaAtual = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+                            pastaAtual = raizInterna
                         }
                         CategoriaItem.VIDEOS -> {
-                            filtroExtensoes = setOf("mp4", "mkv", "avi", "mov", "3gp")
+                            filtroExtensoes = setOf("mp4", "mkv", "avi", "mov", "3gp", "webm", "m4v")
                             tituloFiltro = "Vídeos"
-                            pastaAtual = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+                            pastaAtual = raizInterna
                         }
                         CategoriaItem.APK -> {
-                            filtroExtensoes = setOf("apk")
+                            filtroExtensoes = setOf("apk", "apks", "xapk")
                             tituloFiltro = "Instalar arquivos"
                             pastaAtual = raizInterna
                         }
@@ -144,16 +168,10 @@ fun AppArquivos() {
                     tituloFiltro = null
                     pastaAtual = destino
                 },
-                onVoltar = {
-                    val pai = pastaAtual?.parentFile
-                    if (filtroExtensoes != null || pastaAtual == raizInterna || pai == null) {
-                        filtroExtensoes = null
-                        tituloFiltro = null
-                        pastaAtual = null
-                    } else {
-                        pastaAtual = pai
-                    }
-                }
+                onAbrirArquivo = { arquivo ->
+                    abrirArquivoLocal(context, arquivo)
+                },
+                onVoltar = voltarUmNivel
             )
         }
     }
@@ -174,7 +192,7 @@ fun TelaInicial(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(top = 24.dp, bottom = 32.dp),
+        contentPadding = PaddingValues(top = 16.dp, bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
         item {
@@ -381,6 +399,7 @@ fun TelaExplorador(
     colunas: Int,
     onAlterarColunas: (Int) -> Unit,
     onNavegarPasta: (File) -> Unit,
+    onAbrirArquivo: (File) -> Unit,
     onVoltar: () -> Unit
 ) {
     val itens = remember(pastaAtual, extensoesFiltro) {
@@ -392,7 +411,7 @@ fun TelaExplorador(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 12.dp),
+                .padding(horizontal = 8.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onVoltar) {
@@ -455,7 +474,11 @@ fun TelaExplorador(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .clickable {
-                                if (isDir) onNavegarPasta(item)
+                                if (isDir) {
+                                    onNavegarPasta(item)
+                                } else {
+                                    onAbrirArquivo(item)
+                                }
                             }
                             .padding(4.dp),
                         horizontalAlignment = if (colunas == 1) Alignment.Start else Alignment.CenterHorizontally
@@ -465,9 +488,9 @@ fun TelaExplorador(
                             horizontalArrangement = if (colunas == 1) Arrangement.Start else Arrangement.Center
                         ) {
                             Icon(
-                                imageVector = if (isDir) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
+                                imageVector = if (isDir) Icons.Rounded.Folder else iconeParaArquivo(item),
                                 contentDescription = null,
-                                tint = if (isDir) Color(0xFFFFC107) else Color(0xFF90CAF9),
+                                tint = if (isDir) Color(0xFFFFC107) else corParaArquivo(item),
                                 modifier = Modifier.size(
                                     when {
                                         colunas == 1 -> 36.dp
@@ -522,18 +545,74 @@ fun TelaExplorador(
     }
 }
 
+private fun iconeParaArquivo(file: File): ImageVector {
+    return when (file.extension.lowercase()) {
+        "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic" -> Icons.Rounded.Image
+        "mp4", "mkv", "avi", "mov", "3gp", "webm", "m4v" -> Icons.Rounded.PlayCircle
+        "mp3", "wav", "ogg", "m4a", "flac", "aac", "opus" -> Icons.Rounded.MusicNote
+        "apk", "apks", "xapk" -> Icons.Rounded.Android
+        else -> Icons.Rounded.InsertDriveFile
+    }
+}
+
+private fun corParaArquivo(file: File): Color {
+    return when (file.extension.lowercase()) {
+        "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic" -> Color(0xFFF06292)
+        "mp4", "mkv", "avi", "mov", "3gp", "webm", "m4v" -> Color(0xFFBA68C8)
+        "mp3", "wav", "ogg", "m4a", "flac", "aac", "opus" -> Color(0xFF7986CB)
+        "apk", "apks", "xapk" -> Color(0xFF81C784)
+        else -> Color(0xFF90CAF9)
+    }
+}
+
 private fun listarItens(pasta: File, extensoesFiltro: Set<String>?): List<File> {
     if (!pasta.exists() || !pasta.canRead()) return emptyList()
-    val filhos = pasta.listFiles() ?: return emptyList()
-    return filhos
-        .filter { arquivo ->
-            if (extensoesFiltro == null) {
-                true
-            } else {
-                !arquivo.isDirectory && extensoesFiltro.contains(arquivo.extension.lowercase())
+
+    if (extensoesFiltro == null) {
+        val filhos = pasta.listFiles() ?: return emptyList()
+        return filhos
+            .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() })
+    }
+
+    // Busca recursiva em todo o armazenamento para categorias (Vídeos, Imagens, Áudio, Docs, APKs)
+    val encontrados = mutableListOf<File>()
+    fun varrer(dir: File, profundidade: Int) {
+        if (profundidade > 6) return
+        val lista = dir.listFiles() ?: return
+        for (f in lista) {
+            val nome = f.name
+            if (nome.startsWith(".")) continue
+            if (f.isDirectory) {
+                if (nome.equals("Android", ignoreCase = true)) continue
+                varrer(f, profundidade + 1)
+            } else if (extensoesFiltro.contains(f.extension.lowercase())) {
+                encontrados.add(f)
             }
         }
-        .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() })
+    }
+    varrer(pasta, 0)
+    return encontrados.sortedByDescending { it.lastModified() }
+}
+
+private fun abrirArquivoLocal(context: Context, arquivo: File) {
+    try {
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.provider",
+            arquivo
+        )
+        val extensao = arquivo.extension.lowercase()
+        val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extensao) ?: "*/*"
+
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, "Abrir com"))
+    } catch (e: Exception) {
+        Toast.makeText(context, "Não foi possível abrir: ${arquivo.name}", Toast.LENGTH_SHORT).show()
+    }
 }
 
 private fun obterEspacoArmazenamento(): Pair<Float, Float> {
