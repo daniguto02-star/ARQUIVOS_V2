@@ -1,10 +1,15 @@
 package com.dani.arquivos
 
+import android.app.Activity
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.pdf.PdfRenderer
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -13,8 +18,9 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.provider.Settings
+import android.util.Rational
+import android.view.WindowManager
 import android.webkit.MimeTypeMap
-import android.widget.MediaController
 import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
@@ -23,7 +29,10 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -62,11 +71,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
+    var emModoPip by mutableStateOf(false)
+        private set
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -76,9 +89,17 @@ class MainActivity : ComponentActivity() {
                     surface = Color(0xFF1A1A1E)
                 )
             ) {
-                AppArquivos()
+                AppArquivos(emModoPip = emModoPip)
             }
         }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        emModoPip = isInPictureInPictureMode
     }
 }
 
@@ -97,7 +118,7 @@ enum class CategoriaItem(
 }
 
 @Composable
-fun AppArquivos() {
+fun AppArquivos(emModoPip: Boolean = false) {
     val context = LocalContext.current
     val raizInterna = Environment.getExternalStorageDirectory()
 
@@ -125,21 +146,21 @@ fun AppArquivos() {
         }
     }
 
-    BackHandler(enabled = arquivoAberto != null || pastaAtual != null) {
+    BackHandler(enabled = !emModoPip && (arquivoAberto != null || pastaAtual != null)) {
         voltarUmNivel()
     }
 
     Surface(
         modifier = Modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .navigationBarsPadding(),
+            .then(if (!emModoPip) Modifier.statusBarsPadding().navigationBarsPadding() else Modifier),
         color = Color(0xFF0A0A0C)
     ) {
         when {
             arquivoAberto != null -> {
                 TelaVisualizadorInterno(
                     arquivo = arquivoAberto!!,
+                    emModoPip = emModoPip,
                     onFechar = { arquivoAberto = null },
                     onAbrirExterno = { abrirArquivoExterno(context, arquivoAberto!!) }
                 )
@@ -221,70 +242,77 @@ fun AppArquivos() {
 @Composable
 fun TelaVisualizadorInterno(
     arquivo: File,
+    emModoPip: Boolean,
     onFechar: () -> Unit,
     onAbrirExterno: () -> Unit
 ) {
     val ext = arquivo.extension.lowercase()
+    val ehVideo = ext in setOf("mp4", "mkv", "avi", "mov", "3gp", "webm", "m4v")
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF0A0A0C))
     ) {
-        // Barra superior do visualizador interno
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Color(0xFF141418))
-                .padding(horizontal = 4.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onFechar) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "Voltar",
-                    tint = Color.White
+        if (!emModoPip && !ehVideo) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF141418))
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onFechar) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "Voltar",
+                        tint = Color.White
+                    )
+                }
+                Text(
+                    text = arquivo.name,
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
-            }
-            Text(
-                text = arquivo.name,
-                color = Color.White,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            IconButton(onClick = onAbrirExterno) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                    contentDescription = "Abrir fora",
-                    tint = Color(0xFF90CAF9)
-                )
+                IconButton(onClick = onAbrirExterno) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                        contentDescription = "Abrir fora",
+                        tint = Color(0xFF90CAF9)
+                    )
+                }
             }
         }
 
-        // Conteúdo de acordo com o tipo do arquivo
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .weight(1f),
             contentAlignment = Alignment.Center
         ) {
-            when (ext) {
-                "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic" -> {
+            when {
+                ehVideo -> {
+                    ReprodutorVideoAvancado(
+                        arquivo = arquivo,
+                        emModoPip = emModoPip,
+                        onVoltar = onFechar,
+                        onAbrirExterno = onAbrirExterno
+                    )
+                }
+                ext in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic") -> {
                     VisualizadorImagem(arquivo)
                 }
-                "mp4", "mkv", "avi", "mov", "3gp", "webm", "m4v" -> {
-                    ReprodutorVideo(arquivo)
-                }
-                "mp3", "wav", "ogg", "m4a", "flac", "aac", "opus" -> {
+                ext in setOf("mp3", "wav", "ogg", "m4a", "flac", "aac", "opus") -> {
                     ReprodutorAudio(arquivo)
                 }
-                "pdf" -> {
+                ext == "pdf" -> {
                     VisualizadorPdf(arquivo)
                 }
-                "txt", "md", "json", "xml", "csv", "log", "kt", "java", "py", "html", "css", "js", "ini", "cfg" -> {
+                ext in setOf("txt", "md", "json", "xml", "csv", "log", "kt", "java", "py", "html", "css", "js", "ini", "cfg") -> {
                     VisualizadorTexto(arquivo)
                 }
                 else -> {
@@ -316,6 +344,455 @@ fun TelaVisualizadorInterno(
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A34))
                         ) {
                             Text("Abrir com outro aplicativo", color = Color.White)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ReprodutorVideoAvancado(
+    arquivo: File,
+    emModoPip: Boolean,
+    onVoltar: () -> Unit,
+    onAbrirExterno: () -> Unit
+) {
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+
+    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
+    var mediaPlayerRef by remember { mutableStateOf<MediaPlayer?>(null) }
+
+    var tocando by remember { mutableStateOf(true) }
+    var posicaoMs by remember { mutableIntStateOf(0) }
+    var duracaoMs by remember { mutableIntStateOf(1) }
+    var velocidade by remember { mutableFloatStateOf(1.0f) }
+    var repetirAutomatico by remember { mutableStateOf(true) }
+    var tocarEmSegundoPlano by remember { mutableStateOf(true) }
+    var mostrarControles by remember { mutableStateOf(true) }
+    var mostrarVelocidades by remember { mutableStateOf(false) }
+
+    // Feedback visual de gestos
+    var feedbackGesto by remember { mutableStateOf<String?>(null) }
+    var brilhoAtual by remember {
+        mutableFloatStateOf(
+            activity?.window?.attributes?.screenBrightness?.takeIf { it >= 0f } ?: 0.6f
+        )
+    }
+    var volumeAtual by remember {
+        mutableIntStateOf(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC))
+    }
+    val volumeMaximo = remember {
+        audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+    }
+
+    val velocidadesDisponiveis = listOf(0.25f, 0.5f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f)
+
+    fun aplicarVelocidade(novaVel: Float) {
+        velocidade = novaVel
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                mediaPlayerRef?.let { mp ->
+                    val foiTocando = mp.isPlaying
+                    mp.playbackParams = mp.playbackParams.setSpeed(novaVel)
+                    if (!foiTocando) {
+                        mp.pause()
+                        tocando = false
+                    } else {
+                        tocando = true
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun buscarPara(novoMs: Int, mensagem: String? = null) {
+        val alvo = novoMs.coerceIn(0, duracaoMs)
+        posicaoMs = alvo
+        try {
+            videoViewRef?.seekTo(alvo)
+        } catch (_: Exception) {
+        }
+        if (mensagem != null) {
+            feedbackGesto = mensagem
+        }
+    }
+
+    fun alternarPlayPause() {
+        val vv = videoViewRef ?: return
+        try {
+            if (vv.isPlaying) {
+                vv.pause()
+                tocando = false
+            } else {
+                vv.start()
+                aplicarVelocidade(velocidade)
+                tocando = true
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun entrarPictureInPicture() {
+        val act = activity ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                act.enterPictureInPictureMode(params)
+            } catch (_: Exception) {
+                Toast.makeText(context, "PiP não suportado neste dispositivo", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            Toast.makeText(context, "PiP requer Android 8.0+", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun capturarTelaVideo() {
+        val vv = videoViewRef
+        if (vv == null) {
+            Toast.makeText(context, "Player não pronto para captura", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val w = vv.width.coerceAtLeast(1)
+            val h = vv.height.coerceAtLeast(1)
+            val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            vv.draw(canvas)
+
+            val pastaCapturas = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                "ArquivosCapturas"
+            )
+            if (!pastaCapturas.exists()) pastaCapturas.mkdirs()
+
+            val nome = "IMG_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}.png"
+            val destino = File(pastaCapturas, nome)
+            FileOutputStream(destino).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 95, out)
+            }
+            Toast.makeText(context, "Captura salva em Pictures/ArquivosCapturas/$nome", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(context, "Erro ao capturar tela: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // Limpa feedback de gesto automaticamente
+    LaunchedEffect(feedbackGesto) {
+        if (feedbackGesto != null) {
+            delay(900)
+            feedbackGesto = null
+        }
+    }
+
+    // Atualiza barra de progresso continuamente
+    LaunchedEffect(tocando, arquivo) {
+        while (true) {
+            try {
+                videoViewRef?.let { vv ->
+                    val dur = vv.duration
+                    if (dur > 0) duracaoMs = dur
+                    if (vv.isPlaying) {
+                        posicaoMs = vv.currentPosition
+                        tocando = true
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            delay(350)
+        }
+    }
+
+    // Mantém reprodução em segundo plano / tela desligada se ativado
+    DisposableEffect(tocarEmSegundoPlano, emModoPip) {
+        onDispose {
+            if (!tocarEmSegundoPlano && !emModoPip) {
+                try {
+                    videoViewRef?.pause()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                VideoView(ctx).apply {
+                    setVideoURI(Uri.fromFile(arquivo))
+                    setOnPreparedListener { mp ->
+                        mediaPlayerRef = mp
+                        duracaoMs = duration.coerceAtLeast(1)
+                        aplicarVelocidade(velocidade)
+                        start()
+                        tocando = true
+                    }
+                    setOnCompletionListener {
+                        if (repetirAutomatico) {
+                            seekTo(0)
+                            start()
+                            aplicarVelocidade(velocidade)
+                            tocando = true
+                        } else {
+                            tocando = false
+                        }
+                    }
+                }.also { videoViewRef = it }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // Camada de gestos na tela (apenas fora do modo PiP)
+        if (!emModoPip) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                // Metade esquerda: brilho (arraste vertical) + voltar 10s (duplo toque)
+                var acumBrilho = 0f
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .pointerInput(arquivo) {
+                            detectTapGestures(
+                                onTap = { mostrarControles = !mostrarControles },
+                                onDoubleTap = {
+                                    buscarPara(posicaoMs - 10_000, "⏪ -10s")
+                                }
+                            )
+                        }
+                        .pointerInput(arquivo) {
+                            detectDragGestures(
+                                onDragStart = { acumBrilho = 0f },
+                                onDrag = { _, dragAmount ->
+                                    acumBrilho += -dragAmount.y / 600f
+                                    val novoBrilho = (brilhoAtual + acumBrilho).coerceIn(0.05f, 1.0f)
+                                    brilhoAtual = novoBrilho
+                                    acumBrilho = 0f
+                                    activity?.window?.let { win ->
+                                        val lp = win.attributes
+                                        lp.screenBrightness = novoBrilho
+                                        win.attributes = lp
+                                    }
+                                    feedbackGesto = "☀️ Brilho: ${(novoBrilho * 100).toInt()}%"
+                                }
+                            )
+                        }
+                )
+
+                // Metade direita: volume (arraste vertical) + avançar 10s (duplo toque)
+                var acumVolume = 0f
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .pointerInput(arquivo) {
+                            detectTapGestures(
+                                onTap = { mostrarControles = !mostrarControles },
+                                onDoubleTap = {
+                                    buscarPara(posicaoMs + 10_000, "⏩ +10s")
+                                }
+                            )
+                        }
+                        .pointerInput(arquivo) {
+                            detectDragGestures(
+                                onDragStart = { acumVolume = 0f },
+                                onDrag = { _, dragAmount ->
+                                    acumVolume += -dragAmount.y / 80f
+                                    val passos = acumVolume.toInt()
+                                    if (passos != 0) {
+                                        val novoVol = (volumeAtual + passos).coerceIn(0, volumeMaximo)
+                                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, novoVol, 0)
+                                        volumeAtual = novoVol
+                                        acumVolume = 0f
+                                        val pct = ((novoVol.toFloat() / volumeMaximo) * 100).toInt()
+                                        feedbackGesto = "🔊 Volume: $pct%"
+                                    }
+                                }
+                            )
+                        }
+                )
+            }
+        }
+
+        // Indicador central flutuante para gestos
+        if (feedbackGesto != null && !emModoPip) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .background(Color(0xCC18181E), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+            ) {
+                Text(
+                    text = feedbackGesto!!,
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        // Controles completos quando não está em PiP
+        if (!emModoPip && mostrarControles) {
+            // Barra superior
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .background(Color(0x990A0A0C))
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onVoltar) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Voltar", tint = Color.White)
+                }
+                Text(
+                    text = arquivo.name,
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = { capturarTelaVideo() }) {
+                    Icon(Icons.Rounded.CameraAlt, contentDescription = "Capturar tela", tint = Color(0xFF4DB6AC))
+                }
+                IconButton(onClick = { entrarPictureInPicture() }) {
+                    Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "Janela flutuante", tint = Color(0xFFFFCA28))
+                }
+                IconButton(onClick = onAbrirExterno) {
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Abrir fora", tint = Color(0xFF90CAF9))
+                }
+            }
+
+            // Painel inferior com velocidade, autoplay, background, seekbar e play/pause
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(Color(0xCC0A0A0C))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                // Linha de opções: Velocidade (0.25x - 3x), Autoplay e Segundo plano/Tela desligada
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = mostrarVelocidades || velocidade != 1.0f,
+                        onClick = { mostrarVelocidades = !mostrarVelocidades },
+                        label = { Text("${velocidade}x", fontSize = 12.sp) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                    )
+
+                    FilterChip(
+                        selected = repetirAutomatico,
+                        onClick = { repetirAutomatico = !repetirAutomatico },
+                        label = { Text("Autoplay", fontSize = 12.sp) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Repeat, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                    )
+
+                    FilterChip(
+                        selected = tocarEmSegundoPlano,
+                        onClick = { tocarEmSegundoPlano = !tocarEmSegundoPlano },
+                        label = { Text("2º plano / Tela off", fontSize = 12.sp) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                    )
+                }
+
+                // Seletor rápido de 0,25x até 3x
+                if (mostrarVelocidades) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        velocidadesDisponiveis.forEach { vel ->
+                            val selecionada = velocidade == vel
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selecionada) Color(0xFFBA68C8) else Color(0xFF22222B))
+                                    .clickable {
+                                        aplicarVelocidade(vel)
+                                        mostrarVelocidades = false
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = "${vel}x",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selecionada) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Barra de progresso do vídeo
+                Slider(
+                    value = posicaoMs.toFloat().coerceIn(0f, duracaoMs.toFloat()),
+                    onValueChange = { valor ->
+                        buscarPara(valor.toInt())
+                    },
+                    valueRange = 0f..duracaoMs.toFloat(),
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color(0xFFBA68C8),
+                        activeTrackColor = Color(0xFFBA68C8)
+                    )
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${formatarTempo(posicaoMs)} / ${formatarTempo(duracaoMs)}",
+                        color = Color(0xFFD0D0D8),
+                        fontSize = 12.sp
+                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = { buscarPara(posicaoMs - 10_000, "⏪ -10s") }) {
+                            Icon(Icons.Rounded.Replay10, contentDescription = "Voltar 10s", tint = Color.White)
+                        }
+                        FilledIconButton(
+                            onClick = { alternarPlayPause() },
+                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = Color(0xFFBA68C8))
+                        ) {
+                            Icon(
+                                imageVector = if (tocando) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = "Play/Pause",
+                                tint = Color.White
+                            )
+                        }
+                        IconButton(onClick = { buscarPara(posicaoMs + 10_000, "⏩ +10s") }) {
+                            Icon(Icons.Rounded.Forward10, contentDescription = "Avançar 10s", tint = Color.White)
                         }
                     }
                 }
@@ -380,25 +857,6 @@ fun VisualizadorImagem(arquivo: File) {
             )
         }
     }
-}
-
-@Composable
-fun ReprodutorVideo(arquivo: File) {
-    AndroidView(
-        factory = { ctx ->
-            VideoView(ctx).apply {
-                val controller = MediaController(ctx)
-                controller.setAnchorView(this)
-                setMediaController(controller)
-                setVideoURI(Uri.fromFile(arquivo))
-                setOnPreparedListener { mp ->
-                    mp.isLooping = false
-                    start()
-                }
-            }
-        },
-        modifier = Modifier.fillMaxSize()
-    )
 }
 
 @Composable
