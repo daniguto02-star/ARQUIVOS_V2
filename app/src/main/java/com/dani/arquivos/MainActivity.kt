@@ -1,16 +1,13 @@
 package com.dani.arquivos
 
 import android.app.Activity
-import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
-import android.graphics.Paint
 import android.graphics.pdf.PdfRenderer
 import android.media.AudioAttributes
 import android.media.AudioManager
@@ -23,17 +20,14 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.provider.Settings
-import android.util.Rational
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -63,6 +57,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix as ComposeColorMatrix
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -96,11 +91,6 @@ private val EXTENSOES_AUDIO = setOf("mp3", "wav", "ogg", "m4a", "flac", "aac", "
 private val EXTENSOES_TEXTO = setOf("txt", "md", "json", "xml", "csv", "log", "kt", "java", "py", "html", "css", "js", "ini", "cfg")
 
 class MainActivity : ComponentActivity() {
-    var emModoPip by mutableStateOf(false)
-        private set
-
-    var pedidoPipAtivo by mutableStateOf(false)
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -110,56 +100,8 @@ class MainActivity : ComponentActivity() {
                     surface = Color(0xFF1A1A1E)
                 )
             ) {
-                AppArquivos(
-                    emModoPip = emModoPip,
-                    pedidoPipAtivo = pedidoPipAtivo,
-                    onSolicitarPip = { dispararPictureInPicture(this) }
-                )
+                AppArquivos()
             }
-        }
-    }
-
-    override fun onUserLeaveHint() {
-        super.onUserLeaveHint()
-        if (pedidoPipAtivo && !emModoPip && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            dispararPictureInPicture(this, silencioso = true)
-        }
-    }
-
-    override fun onPictureInPictureModeChanged(
-        isInPictureInPictureMode: Boolean,
-        newConfig: Configuration
-    ) {
-        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        emModoPip = isInPictureInPictureMode
-    }
-}
-
-private fun dispararPictureInPicture(activity: Activity, silencioso: Boolean = false) {
-    val suporta = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-        activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
-    if (!suporta) {
-        if (!silencioso) {
-            Toast.makeText(activity, "Picture-in-Picture não suportado neste dispositivo", Toast.LENGTH_SHORT).show()
-        }
-        return
-    }
-    try {
-        val builder = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            builder.setAutoEnterEnabled(true)
-            builder.setSeamlessResizeEnabled(true)
-        }
-        val params = builder.build()
-        activity.setPictureInPictureParams(params)
-        val ok = activity.enterPictureInPictureMode(params)
-        if (!ok && !silencioso) {
-            Toast.makeText(activity, "Ative PiP para 'Arquivos' nas configurações do aparelho", Toast.LENGTH_LONG).show()
-        }
-    } catch (_: Exception) {
-        if (!silencioso) {
-            Toast.makeText(activity, "Não foi possível abrir janela flutuante agora", Toast.LENGTH_SHORT).show()
         }
     }
 }
@@ -179,13 +121,8 @@ enum class CategoriaItem(
 }
 
 @Composable
-fun AppArquivos(
-    emModoPip: Boolean = false,
-    pedidoPipAtivo: Boolean = false,
-    onSolicitarPip: () -> Unit = {}
-) {
+fun AppArquivos() {
     val context = LocalContext.current
-    val activity = context as? MainActivity
     val raizInterna = Environment.getExternalStorageDirectory()
 
     var pastaAtual by remember { mutableStateOf<File?>(null) }
@@ -199,7 +136,6 @@ fun AppArquivos(
 
     val voltarUmNivel: () -> Unit = {
         if (arquivoAberto != null) {
-            activity?.pedidoPipAtivo = false
             arquivoAberto = null
         } else {
             val atual = pastaAtual
@@ -214,14 +150,15 @@ fun AppArquivos(
         }
     }
 
-    BackHandler(enabled = !emModoPip && (arquivoAberto != null || pastaAtual != null)) {
+    BackHandler(enabled = arquivoAberto != null || pastaAtual != null) {
         voltarUmNivel()
     }
 
     Surface(
         modifier = Modifier
             .fillMaxSize()
-            .then(if (!emModoPip) Modifier.statusBarsPadding().navigationBarsPadding() else Modifier),
+            .statusBarsPadding()
+            .navigationBarsPadding(),
         color = Color(0xFF0A0A0C)
     ) {
         when {
@@ -239,12 +176,7 @@ fun AppArquivos(
                     arquivo = arquivoAberto!!,
                     proximoVideo = proximoVideo,
                     onSelecionarVideo = { prox -> arquivoAberto = prox },
-                    emModoPip = emModoPip,
-                    onSolicitarPip = onSolicitarPip,
-                    onFechar = {
-                        activity?.pedidoPipAtivo = false
-                        arquivoAberto = null
-                    },
+                    onFechar = { arquivoAberto = null },
                     onAbrirExterno = { abrirArquivoExterno(context, arquivoAberto!!) }
                 )
             }
@@ -328,8 +260,6 @@ fun TelaVisualizadorInterno(
     arquivo: File,
     proximoVideo: File?,
     onSelecionarVideo: (File) -> Unit,
-    emModoPip: Boolean,
-    onSolicitarPip: () -> Unit,
     onFechar: () -> Unit,
     onAbrirExterno: () -> Unit
 ) {
@@ -341,7 +271,7 @@ fun TelaVisualizadorInterno(
             .fillMaxSize()
             .background(Color(0xFF0A0A0C))
     ) {
-        if (!emModoPip && !ehVideo) {
+        if (!ehVideo) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -387,8 +317,6 @@ fun TelaVisualizadorInterno(
                         arquivo = arquivo,
                         proximoVideo = proximoVideo,
                         onSelecionarVideo = onSelecionarVideo,
-                        emModoPip = emModoPip,
-                        onSolicitarPip = onSolicitarPip,
                         onVoltar = onFechar,
                         onAbrirExterno = onAbrirExterno
                     )
@@ -447,14 +375,11 @@ fun ReprodutorVideoAvancado(
     arquivo: File,
     proximoVideo: File?,
     onSelecionarVideo: (File) -> Unit,
-    emModoPip: Boolean,
-    onSolicitarPip: () -> Unit,
     onVoltar: () -> Unit,
     onAbrirExterno: () -> Unit
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
-    val mainActivity = context as? MainActivity
     val lifecycleOwner = activity as? LifecycleOwner
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
 
@@ -490,27 +415,18 @@ fun ReprodutorVideoAvancado(
 
     val velocidadesDisponiveis = listOf(0.25f, 0.5f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f)
 
-    LaunchedEffect(arquivo) {
-        mainActivity?.pedidoPipAtivo = true
-    }
-
-    fun aplicarVelocidadeSegura(mp: MediaPlayer?, novaVel: Float) {
-        if (mp == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
-        try {
-            val estavaTocando = mp.isPlaying
-            val params = mp.playbackParams.setSpeed(novaVel)
-            mp.playbackParams = params
-            if (!estavaTocando) {
-                mp.pause()
-            }
-        } catch (_: Exception) {
-        }
-    }
-
     fun aplicarVelocidade(novaVel: Float) {
         velocidade = novaVel
-        aplicarVelocidadeSegura(mediaPlayerRef, novaVel)
-        aplicarVelocidadeSegura(audioBackgroundPlayer, novaVel)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                audioBackgroundPlayer?.let { bg ->
+                    if (bg.isPlaying) {
+                        bg.playbackParams = bg.playbackParams.setSpeed(novaVel)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
     }
 
     fun acionarFimDoVideo() {
@@ -520,7 +436,6 @@ fun ReprodutorVideoAvancado(
                 try {
                     videoViewRef?.seekTo(0)
                     videoViewRef?.start()
-                    aplicarVelocidadeSegura(mediaPlayerRef, velocidade)
                 } catch (_: Exception) {
                 }
                 tocando = true
@@ -559,7 +474,6 @@ fun ReprodutorVideoAvancado(
                     tocando = false
                 } else {
                     bg.start()
-                    aplicarVelocidadeSegura(bg, velocidade)
                     tocando = true
                 }
                 return
@@ -570,7 +484,6 @@ fun ReprodutorVideoAvancado(
                 tocando = false
             } else {
                 vv.start()
-                aplicarVelocidadeSegura(mediaPlayerRef, velocidade)
                 tocando = true
             }
         } catch (_: Exception) {
@@ -671,12 +584,13 @@ fun ReprodutorVideoAvancado(
         }
     }
 
-    DisposableEffect(lifecycleOwner, tocarEmSegundoPlano, emModoPip, tocando, posicaoMs) {
+    DisposableEffect(lifecycleOwner, tocarEmSegundoPlano, tocando) {
         if (lifecycleOwner == null) return@DisposableEffect onDispose {}
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
-                    val posRetomada = if (usandoAudioBackground) {
+                    val veioDeBackground = usandoAudioBackground
+                    val posRetomada = if (veioDeBackground) {
                         audioBackgroundPlayer?.currentPosition ?: posicaoMs
                     } else {
                         posicaoMs
@@ -684,10 +598,11 @@ fun ReprodutorVideoAvancado(
                     pararAudioBackground()
                     try {
                         videoViewRef?.let { vv ->
-                            vv.seekTo(posRetomada)
+                            if (veioDeBackground && posRetomada > 0) {
+                                vv.seekTo(posRetomada)
+                            }
                             if (tocando && !vv.isPlaying) {
                                 vv.start()
-                                aplicarVelocidadeSegura(mediaPlayerRef, velocidade)
                             }
                         }
                     } catch (_: Exception) {
@@ -700,13 +615,13 @@ fun ReprodutorVideoAvancado(
                         posicaoMs
                     }
                     posicaoMs = posAtual
-                    if (tocarEmSegundoPlano && tocando && !emModoPip) {
+                    if (tocarEmSegundoPlano && tocando) {
                         try {
                             videoViewRef?.pause()
                         } catch (_: Exception) {
                         }
                         iniciarAudioBackground(posAtual)
-                    } else if (!emModoPip) {
+                    } else {
                         try {
                             videoViewRef?.pause()
                         } catch (_: Exception) {
@@ -729,7 +644,7 @@ fun ReprodutorVideoAvancado(
         }
     }
 
-    LaunchedEffect(tocando, arquivo, autoplayProximo, loopMesmoVideo, usandoAudioBackground) {
+    LaunchedEffect(arquivo, usandoAudioBackground) {
         while (true) {
             try {
                 if (usandoAudioBackground) {
@@ -745,12 +660,7 @@ fun ReprodutorVideoAvancado(
                         val dur = vv.duration
                         if (dur > 0) duracaoMs = dur
                         if (vv.isPlaying) {
-                            val atual = vv.currentPosition
-                            posicaoMs = atual
-                            tocando = true
-                            if (dur > 1000 && atual >= dur - 450) {
-                                acionarFimDoVideo()
-                            }
+                            posicaoMs = vv.currentPosition
                         }
                     }
                 }
@@ -760,7 +670,7 @@ fun ReprodutorVideoAvancado(
         }
     }
 
-    if (modoEdicaoAberto && !emModoPip) {
+    if (modoEdicaoAberto) {
         EditorVideoTela(
             arquivo = arquivo,
             duracaoMs = duracaoMs,
@@ -783,15 +693,8 @@ fun ReprodutorVideoAvancado(
                         setOnPreparedListener { mp ->
                             mediaPlayerRef = mp
                             duracaoMs = duration.coerceAtLeast(1)
-                            if (posicaoMs > 0) {
-                                seekTo(posicaoMs)
-                            }
-                            if (velocidade != 1.0f) {
-                                aplicarVelocidadeSegura(mp, velocidade)
-                            }
-                            if (tocando) {
-                                start()
-                            }
+                            start()
+                            tocando = true
                         }
                         setOnCompletionListener {
                             acionarFimDoVideo()
@@ -802,91 +705,89 @@ fun ReprodutorVideoAvancado(
             )
         }
 
-        if (!emModoPip) {
-            var acumBrilho = 0f
-            var acumVolumePx = 0f
-            var acumSeekMs = 0
-            var gestoHorizontalAtivo = false
+        var acumBrilho = 0f
+        var acumVolumePx = 0f
+        var acumSeekMs = 0
+        var gestoHorizontalAtivo = false
 
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(arquivo, duracaoMs) {
-                        detectTapGestures(
-                            onTap = { mostrarControles = !mostrarControles },
-                            onDoubleTap = { offset ->
-                                if (offset.x < size.width / 2f) {
-                                    buscarPara(posicaoMs - 10_000, "⏪ -10s")
-                                } else {
-                                    buscarPara(posicaoMs + 10_000, "⏩ +10s")
-                                }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(arquivo, duracaoMs) {
+                    detectTapGestures(
+                        onTap = { mostrarControles = !mostrarControles },
+                        onDoubleTap = { offset ->
+                            if (offset.x < size.width / 2f) {
+                                buscarPara(posicaoMs - 10_000, "⏪ -10s")
+                            } else {
+                                buscarPara(posicaoMs + 10_000, "⏩ +10s")
                             }
-                        )
-                    }
-                    .pointerInput(arquivo, duracaoMs) {
-                        detectDragGestures(
-                            onDragStart = {
-                                acumBrilho = 0f
-                                acumVolumePx = 0f
-                                acumSeekMs = 0
-                                gestoHorizontalAtivo = false
-                            },
-                            onDragEnd = {
-                                if (gestoHorizontalAtivo && acumSeekMs != 0) {
-                                    buscarPara(posicaoMs + acumSeekMs)
-                                }
-                                gestoHorizontalAtivo = false
-                                acumSeekMs = 0
-                            },
-                            onDrag = { change, dragAmount ->
-                                change.consume()
-                                val dx = dragAmount.x
-                                val dy = dragAmount.y
+                        }
+                    )
+                }
+                .pointerInput(arquivo, duracaoMs) {
+                    detectDragGestures(
+                        onDragStart = {
+                            acumBrilho = 0f
+                            acumVolumePx = 0f
+                            acumSeekMs = 0
+                            gestoHorizontalAtivo = false
+                        },
+                        onDragEnd = {
+                            if (gestoHorizontalAtivo && acumSeekMs != 0) {
+                                buscarPara(posicaoMs + acumSeekMs)
+                            }
+                            gestoHorizontalAtivo = false
+                            acumSeekMs = 0
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            val dx = dragAmount.x
+                            val dy = dragAmount.y
 
-                                if (!gestoHorizontalAtivo && abs(dx) > abs(dy) * 1.3f && abs(dx) > 6f) {
-                                    gestoHorizontalAtivo = true
-                                }
+                            if (!gestoHorizontalAtivo && abs(dx) > abs(dy) * 1.3f && abs(dx) > 6f) {
+                                gestoHorizontalAtivo = true
+                            }
 
-                                if (gestoHorizontalAtivo) {
-                                    val deltaMs = ((dx / size.width.coerceAtLeast(1)) * 60_000f).toInt()
-                                    acumSeekMs += deltaMs
-                                    val alvoPreview = (posicaoMs + acumSeekMs).coerceIn(0, duracaoMs)
-                                    val sinal = if (acumSeekMs >= 0) "+" else ""
-                                    feedbackGesto = "${formatarTempo(alvoPreview)} ($sinal${acumSeekMs / 1000}s)"
+                            if (gestoHorizontalAtivo) {
+                                val deltaMs = ((dx / size.width.coerceAtLeast(1)) * 60_000f).toInt()
+                                acumSeekMs += deltaMs
+                                val alvoPreview = (posicaoMs + acumSeekMs).coerceIn(0, duracaoMs)
+                                val sinal = if (acumSeekMs >= 0) "+" else ""
+                                feedbackGesto = "${formatarTempo(alvoPreview)} ($sinal${acumSeekMs / 1000}s)"
+                            } else {
+                                val ladoEsquerdo = change.position.x < size.width / 2f
+                                if (ladoEsquerdo) {
+                                    acumBrilho += -dy / 420f
+                                    val novoBrilho = (brilhoAtual + acumBrilho).coerceIn(0.05f, 1.0f)
+                                    brilhoAtual = novoBrilho
+                                    acumBrilho = 0f
+                                    activity?.window?.let { win ->
+                                        val lp = win.attributes
+                                        lp.screenBrightness = novoBrilho
+                                        win.attributes = lp
+                                    }
+                                    feedbackGesto = "☀️ Brilho: ${(novoBrilho * 100).toInt()}%"
                                 } else {
-                                    val ladoEsquerdo = change.position.x < size.width / 2f
-                                    if (ladoEsquerdo) {
-                                        acumBrilho += -dy / 420f
-                                        val novoBrilho = (brilhoAtual + acumBrilho).coerceIn(0.05f, 1.0f)
-                                        brilhoAtual = novoBrilho
-                                        acumBrilho = 0f
-                                        activity?.window?.let { win ->
-                                            val lp = win.attributes
-                                            lp.screenBrightness = novoBrilho
-                                            win.attributes = lp
-                                        }
-                                        feedbackGesto = "☀️ Brilho: ${(novoBrilho * 100).toInt()}%"
-                                    } else {
-                                        acumVolumePx += -dy
-                                        val passos = (acumVolumePx / 22f).toInt()
-                                        if (passos != 0) {
-                                            val volSistema = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                                            val novoVol = (volSistema + passos).coerceIn(0, volumeMaximo)
-                                            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, novoVol, 0)
-                                            volumeAtual = novoVol
-                                            acumVolumePx -= passos * 22f
-                                            val pct = ((novoVol.toFloat() / volumeMaximo) * 100).toInt()
-                                            feedbackGesto = "🔊 Volume: $pct%"
-                                        }
+                                    acumVolumePx += -dy
+                                    val passos = (acumVolumePx / 22f).toInt()
+                                    if (passos != 0) {
+                                        val volSistema = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                        val novoVol = (volSistema + passos).coerceIn(0, volumeMaximo)
+                                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, novoVol, 0)
+                                        volumeAtual = novoVol
+                                        acumVolumePx -= passos * 22f
+                                        val pct = ((novoVol.toFloat() / volumeMaximo) * 100).toInt()
+                                        feedbackGesto = "🔊 Volume: $pct%"
                                     }
                                 }
                             }
-                        )
-                    }
-            )
-        }
+                        }
+                    )
+                }
+        )
 
-        if (feedbackGesto != null && !emModoPip) {
+        if (feedbackGesto != null) {
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -902,7 +803,7 @@ fun ReprodutorVideoAvancado(
             }
         }
 
-        if (!emModoPip && mostrarControles) {
+        if (mostrarControles) {
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -912,7 +813,6 @@ fun ReprodutorVideoAvancado(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = {
-                    mainActivity?.pedidoPipAtivo = false
                     pararAudioBackground()
                     onVoltar()
                 }) {
@@ -932,9 +832,6 @@ fun ReprodutorVideoAvancado(
                 }
                 IconButton(onClick = { capturarQuadroReal() }) {
                     Icon(Icons.Rounded.CameraAlt, contentDescription = "Capturar tela", tint = Color(0xFF4DB6AC))
-                }
-                IconButton(onClick = { onSolicitarPip() }) {
-                    Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "Janela flutuante", tint = Color(0xFFFFCA28))
                 }
                 IconButton(onClick = onAbrirExterno) {
                     Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Abrir fora", tint = Color(0xFF90CAF9))
@@ -1141,7 +1038,7 @@ fun EditorVideoTela(
 
     val colorFilterFiltro: ColorFilter? = when (filtroNome) {
         "P&B" -> ColorFilter.colorMatrix(ComposeColorMatrix().apply { setToSaturation(0f) })
-       "Sépia" -> ColorFilter.colorMatrix(
+        "Sépia" -> ColorFilter.colorMatrix(
             ComposeColorMatrix(
                 floatArrayOf(
                     0.393f, 0.769f, 0.189f, 0f, 0f,
@@ -1160,7 +1057,6 @@ fun EditorVideoTela(
             .fillMaxSize()
             .background(Color(0xFF0A0A0C))
     ) {
-        // Topo: X e Salvar (inspirado na tela 3 e 4)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1209,7 +1105,6 @@ fun EditorVideoTela(
             }
         }
 
-        // Área de prévia central
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -1256,7 +1151,6 @@ fun EditorVideoTela(
             }
         }
 
-        // Tempo atual / duração + Desfazer / Refazer
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1294,7 +1188,6 @@ fun EditorVideoTela(
             }
         }
 
-        // Linha do tempo com quadros e botão +
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1349,7 +1242,6 @@ fun EditorVideoTela(
             }
         }
 
-        // Controles da aba selecionada
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1411,7 +1303,6 @@ fun EditorVideoTela(
             }
         }
 
-        // Barra inferior com ícones (Editor, Música, Legendas, Proporção, Ajustar, Filtros)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2010,6 +1901,65 @@ fun TelaInicial(
 }
 
 @Composable
+private fun MiniaturaVideo(file: File, modifier: Modifier = Modifier) {
+    var thumb by remember(file.absolutePath) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(file.absolutePath) {
+        thumb = withContext(Dispatchers.IO) {
+            val retr = MediaMetadataRetriever()
+            try {
+                retr.setDataSource(file.absolutePath)
+                val bmp = retr.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                    ?: retr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST)
+                bmp?.asImageBitmap()
+            } catch (_: Exception) {
+                null
+            } finally {
+                try { retr.release() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFF1A1A22)),
+        contentAlignment = Alignment.Center
+    ) {
+        if (thumb != null) {
+            Image(
+                bitmap = thumb!!,
+                contentDescription = file.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(3.dp)
+                    .size(18.dp)
+                    .background(Color(0xB3000000), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(12.dp)
+                )
+            }
+        } else {
+            Icon(
+                imageVector = Icons.Rounded.PlayCircle,
+                contentDescription = null,
+                tint = Color(0xFFBA68C8),
+                modifier = Modifier.size(28.dp)
+            )
+        }
+    }
+}
+
+@Composable
 fun TelaExplorador(
     pastaAtual: File,
     tituloPersonalizado: String?,
@@ -2087,6 +2037,7 @@ fun TelaExplorador(
             ) {
                 items(itens) { item ->
                     val isDir = item.isDirectory
+                    val ehVideo = !isDir && item.extension.lowercase() in EXTENSOES_VIDEO
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2105,18 +2056,30 @@ fun TelaExplorador(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = if (colunas == 1) Arrangement.Start else Arrangement.Center
                         ) {
-                            Icon(
-                                imageVector = if (isDir) Icons.Rounded.Folder else iconeParaArquivo(item),
-                                contentDescription = null,
-                                tint = if (isDir) Color(0xFFFFC107) else corParaArquivo(item),
-                                modifier = Modifier.size(
-                                    when {
-                                        colunas == 1 -> 36.dp
-                                        colunas >= 5 -> 38.dp
-                                        else -> 46.dp
-                                    }
+                            if (ehVideo) {
+                                val tamThumb = when {
+                                    colunas == 1 -> 48.dp
+                                    colunas >= 5 -> 54.dp
+                                    else -> 68.dp
+                                }
+                                MiniaturaVideo(
+                                    file = item,
+                                    modifier = Modifier.size(tamThumb)
                                 )
-                            )
+                            } else {
+                                Icon(
+                                    imageVector = if (isDir) Icons.Rounded.Folder else iconeParaArquivo(item),
+                                    contentDescription = null,
+                                    tint = if (isDir) Color(0xFFFFC107) else corParaArquivo(item),
+                                    modifier = Modifier.size(
+                                        when {
+                                            colunas == 1 -> 36.dp
+                                            colunas >= 5 -> 38.dp
+                                            else -> 46.dp
+                                        }
+                                    )
+                                )
+                            }
                             if (colunas == 1) {
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column {
