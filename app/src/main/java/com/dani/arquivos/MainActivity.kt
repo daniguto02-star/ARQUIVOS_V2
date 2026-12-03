@@ -635,7 +635,7 @@ fun ReprodutorVideoAvancado(
         try {
             retriever.setDataSource(arquivo.absolutePath)
             val tempoUs = (posAtual.coerceAtLeast(0)) * 1000L
-            val frame = retriever.getFrameAtTime(tempoUs, MediaMetadataRetriever.OPTION_CLOSEST_FRAME)
+            val frame = retriever.getFrameAtTime(tempoUs, MediaMetadataRetriever.OPTION_CLOSEST)
                 ?: retriever.getFrameAtTime(tempoUs)
 
             if (frame == null) {
@@ -1116,11 +1116,11 @@ fun EditorVideoTela(
             val retr = MediaMetadataRetriever()
             try {
                 retr.setDataSource(arquivo.absolutePath)
-                quadroPreview = retr.getFrameAtTime(tempoAtualMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_FRAME)
+                quadroPreview = retr.getFrameAtTime(tempoAtualMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
                 if (miniaturas.isEmpty()) {
                     val durUs = (duracaoMs.coerceAtLeast(1000)) * 1000L
                     val thumbs = (0..5).mapNotNull { i ->
-                        retr.getFrameAtTime((durUs * i) / 6L, MediaMetadataRetriever.OPTION_CLOSEST_FRAME)
+                        retr.getFrameAtTime((durUs * i) / 6L, MediaMetadataRetriever.OPTION_CLOSEST)
                     }
                     miniaturas = thumbs
                 }
@@ -1141,11 +1141,14 @@ fun EditorVideoTela(
 
     val colorFilterFiltro: ColorFilter? = when (filtroNome) {
         "P&B" -> ColorFilter.colorMatrix(ComposeColorMatrix().apply { setToSaturation(0f) })
-        "Sépia" -> ColorFilter.colorMatrix(
+       "Sépia" -> ColorFilter.colorMatrix(
             ComposeColorMatrix(
-                ColorMatrix().apply {
-                    setScale(1.15f, 0.95f, 0.7f, 1f)
-                }.values
+                floatArrayOf(
+                    0.393f, 0.769f, 0.189f, 0f, 0f,
+                    0.349f, 0.686f, 0.168f, 0f, 0f,
+                    0.272f, 0.534f, 0.131f, 0f, 0f,
+                    0f, 0f, 0f, 1f, 0f
+                )
             )
         )
         "Vívido" -> ColorFilter.colorMatrix(ComposeColorMatrix().apply { setToSaturation(1.45f) })
