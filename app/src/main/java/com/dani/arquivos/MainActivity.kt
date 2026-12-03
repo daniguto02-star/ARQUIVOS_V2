@@ -465,7 +465,6 @@ fun ReprodutorVideoAvancado(
             }
             autoplayProximo && proximoVideo != null -> {
                 transicaoDisparada = true
-                pararAudioBackground()
                 onSelecionarVideo(proximoVideo)
             }
             else -> {
