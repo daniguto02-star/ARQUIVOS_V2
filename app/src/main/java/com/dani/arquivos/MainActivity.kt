@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.pdf.PdfRenderer
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
@@ -59,7 +60,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -70,6 +70,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -389,7 +390,7 @@ fun ReprodutorVideoAvancado(
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
-    val lifecycleOwner = LocalLifecycleOwner.current
+    val lifecycleOwner = activity as? LifecycleOwner
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val suportaPip = remember {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -398,13 +399,14 @@ fun ReprodutorVideoAvancado(
 
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
     var mediaPlayerRef by remember { mutableStateOf<MediaPlayer?>(null) }
+    var audioBackgroundPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var usandoAudioBackground by remember { mutableStateOf(false) }
 
-    var tocando by remember { mutableStateOf(true) }
-    var posicaoMs by remember { mutableIntStateOf(0) }
-    var duracaoMs by remember { mutableIntStateOf(1) }
+    var tocando by remember(arquivo) { mutableStateOf(true) }
+    var posicaoMs by remember(arquivo) { mutableIntStateOf(0) }
+    var duracaoMs by remember(arquivo) { mutableIntStateOf(1) }
     var velocidade by remember { mutableFloatStateOf(1.0f) }
 
-    // Autoplay = próximo vídeo da lista; Loop = repetir o mesmo vídeo infinitamente
     var autoplayProximo by remember { mutableStateOf(true) }
     var loopMesmoVideo by remember { mutableStateOf(false) }
     var tocarEmSegundoPlano by remember { mutableStateOf(true) }
@@ -417,7 +419,6 @@ fun ReprodutorVideoAvancado(
             activity?.window?.attributes?.screenBrightness?.takeIf { it >= 0f } ?: 0.6f
         )
     }
-    var volumeAcumuladorPx by remember { mutableFloatStateOf(0f) }
     var volumeAtual by remember {
         mutableIntStateOf(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC))
     }
@@ -441,8 +442,34 @@ fun ReprodutorVideoAvancado(
                         tocando = true
                     }
                 }
+                audioBackgroundPlayer?.let { bg ->
+                    if (bg.isPlaying) {
+                        bg.playbackParams = bg.playbackParams.setSpeed(novaVel)
+                    }
+                }
             }
         } catch (_: Exception) {
+        }
+    }
+
+    fun acionarFimDoVideo() {
+        when {
+            loopMesmoVideo -> {
+                posicaoMs = 0
+                try {
+                    videoViewRef?.seekTo(0)
+                    videoViewRef?.start()
+                    aplicarVelocidade(velocidade)
+                } catch (_: Exception) {
+                }
+                tocando = true
+            }
+            autoplayProximo && proximoVideo != null -> {
+                onSelecionarVideo(proximoVideo)
+            }
+            else -> {
+                tocando = false
+            }
         }
     }
 
@@ -450,7 +477,11 @@ fun ReprodutorVideoAvancado(
         val alvo = novoMs.coerceIn(0, duracaoMs)
         posicaoMs = alvo
         try {
-            videoViewRef?.seekTo(alvo)
+            if (usandoAudioBackground) {
+                audioBackgroundPlayer?.seekTo(alvo)
+            } else {
+                videoViewRef?.seekTo(alvo)
+            }
         } catch (_: Exception) {
         }
         if (mensagem != null) {
@@ -459,8 +490,20 @@ fun ReprodutorVideoAvancado(
     }
 
     fun alternarPlayPause() {
-        val vv = videoViewRef ?: return
         try {
+            if (usandoAudioBackground) {
+                val bg = audioBackgroundPlayer ?: return
+                if (bg.isPlaying) {
+                    bg.pause()
+                    tocando = false
+                } else {
+                    bg.start()
+                    aplicarVelocidade(velocidade)
+                    tocando = true
+                }
+                return
+            }
+            val vv = videoViewRef ?: return
             if (vv.isPlaying) {
                 vv.pause()
                 tocando = false
@@ -473,16 +516,64 @@ fun ReprodutorVideoAvancado(
         }
     }
 
-    fun atualizarParamsPip(autoEnter: Boolean) {
+    fun pararAudioBackground() {
+        usandoAudioBackground = false
+        try {
+            audioBackgroundPlayer?.let { bg ->
+                if (bg.isPlaying) bg.stop()
+                bg.release()
+            }
+        } catch (_: Exception) {
+        }
+        audioBackgroundPlayer = null
+    }
+
+    fun iniciarAudioBackground(posicaoInicialMs: Int) {
+        pararAudioBackground()
+        try {
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                setDataSource(arquivo.absolutePath)
+                prepare()
+                seekTo(posicaoInicialMs.coerceAtLeast(0))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && velocidade != 1.0f) {
+                    playbackParams = playbackParams.setSpeed(velocidade)
+                }
+                setOnCompletionListener {
+                    if (loopMesmoVideo) {
+                        seekTo(0)
+                        start()
+                    } else if (autoplayProximo && proximoVideo != null) {
+                        onSelecionarVideo(proximoVideo)
+                    } else {
+                        tocando = false
+                    }
+                }
+                start()
+            }
+            audioBackgroundPlayer = mp
+            usandoAudioBackground = true
+        } catch (_: Exception) {
+        }
+    }
+
+    fun entrarPictureInPicture() {
         val act = activity ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && suportaPip) {
             try {
-                val builder = PictureInPictureParams.Builder()
+                val params = PictureInPictureParams.Builder()
                     .setAspectRatio(Rational(16, 9))
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    builder.setAutoEnterEnabled(autoEnter)
+                    .build()
+                act.setPictureInPictureParams(params)
+                val entrou = act.enterPictureInPictureMode(params)
+                if (!entrou) {
+                    Toast.makeText(context, "Não foi possível abrir janela flutuante", Toast.LENGTH_SHORT).show()
                 }
-                act.enterPictureInPictureMode(builder.build())
             } catch (_: Exception) {
                 Toast.makeText(context, "Não foi possível abrir janela flutuante", Toast.LENGTH_SHORT).show()
             }
@@ -521,13 +612,26 @@ fun ReprodutorVideoAvancado(
         }
     }
 
-    // Observa ciclo de vida para reprodução em 2º plano / tela desligada vs pausa opcional
-    DisposableEffect(lifecycleOwner, tocarEmSegundoPlano, emModoPip) {
+    DisposableEffect(arquivo) {
+        onDispose {
+            pararAudioBackground()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, tocarEmSegundoPlano, emModoPip, tocando, posicaoMs) {
+        if (lifecycleOwner == null) return@DisposableEffect onDispose {}
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
+                    val posRetomada = if (usandoAudioBackground) {
+                        audioBackgroundPlayer?.currentPosition ?: posicaoMs
+                    } else {
+                        posicaoMs
+                    }
+                    pararAudioBackground()
                     try {
                         videoViewRef?.let { vv ->
+                            vv.seekTo(posRetomada)
                             if (tocando && !vv.isPlaying) {
                                 vv.start()
                                 aplicarVelocidade(velocidade)
@@ -537,7 +641,19 @@ fun ReprodutorVideoAvancado(
                     }
                 }
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
-                    if (!tocarEmSegundoPlano && !emModoPip) {
+                    val posAtual = try {
+                        videoViewRef?.currentPosition ?: posicaoMs
+                    } catch (_: Exception) {
+                        posicaoMs
+                    }
+                    posicaoMs = posAtual
+                    if (tocarEmSegundoPlano && tocando && !emModoPip) {
+                        try {
+                            videoViewRef?.pause()
+                        } catch (_: Exception) {
+                        }
+                        iniciarAudioBackground(posAtual)
+                    } else if (!emModoPip) {
                         try {
                             videoViewRef?.pause()
                         } catch (_: Exception) {
@@ -560,20 +676,34 @@ fun ReprodutorVideoAvancado(
         }
     }
 
-    LaunchedEffect(tocando, arquivo) {
+    LaunchedEffect(tocando, arquivo, autoplayProximo, loopMesmoVideo, usandoAudioBackground) {
         while (true) {
             try {
-                videoViewRef?.let { vv ->
-                    val dur = vv.duration
-                    if (dur > 0) duracaoMs = dur
-                    if (vv.isPlaying) {
-                        posicaoMs = vv.currentPosition
-                        tocando = true
+                if (usandoAudioBackground) {
+                    audioBackgroundPlayer?.let { bg ->
+                        val dur = bg.duration
+                        if (dur > 0) duracaoMs = dur
+                        if (bg.isPlaying) {
+                            posicaoMs = bg.currentPosition
+                        }
+                    }
+                } else {
+                    videoViewRef?.let { vv ->
+                        val dur = vv.duration
+                        if (dur > 0) duracaoMs = dur
+                        if (vv.isPlaying) {
+                            val atual = vv.currentPosition
+                            posicaoMs = atual
+                            tocando = true
+                            if (dur > 1000 && atual >= dur - 450) {
+                                acionarFimDoVideo()
+                            }
+                        }
                     }
                 }
             } catch (_: Exception) {
             }
-            delay(300)
+            delay(250)
         }
     }
 
@@ -583,41 +713,33 @@ fun ReprodutorVideoAvancado(
             .background(Color.Black)
     ) {
         key(arquivo.absolutePath) {
-        AndroidView(
-            factory = { ctx ->
-                VideoView(ctx).apply {
-                    setVideoURI(Uri.fromFile(arquivo))
-                    setOnPreparedListener { mp ->
-                        mediaPlayerRef = mp
-                        duracaoMs = duration.coerceAtLeast(1)
-                        aplicarVelocidade(velocidade)
-                        start()
-                        tocando = true
-                    }
-                    setOnCompletionListener {
-                        when {
-                            loopMesmoVideo -> {
-                                seekTo(0)
+            AndroidView(
+                factory = { ctx ->
+                    VideoView(ctx).apply {
+                        setVideoURI(Uri.fromFile(arquivo))
+                        setOnPreparedListener { mp ->
+                            mediaPlayerRef = mp
+                            duracaoMs = duration.coerceAtLeast(1)
+                            if (posicaoMs > 0) {
+                                seekTo(posicaoMs)
+                            }
+                            aplicarVelocidade(velocidade)
+                            if (tocando) {
                                 start()
-                                aplicarVelocidade(velocidade)
-                                tocando = true
-                            }
-                            autoplayProximo && proximoVideo != null -> {
-                                onSelecionarVideo(proximoVideo)
-                            }
-                            else -> {
-                                tocando = false
                             }
                         }
-                    }
-                }.also { videoViewRef = it }
-            },
-            modifier = Modifier.fillMaxSize()
-        )
-}
-        // Gestos de toque, arraste horizontal (tempo) e arraste vertical (brilho / volume)
+                        setOnCompletionListener {
+                            acionarFimDoVideo()
+                        }
+                    }.also { videoViewRef = it }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
         if (!emModoPip) {
             var acumBrilho = 0f
+            var acumVolumePx = 0f
             var acumSeekMs = 0
             var gestoHorizontalAtivo = false
 
@@ -636,11 +758,11 @@ fun ReprodutorVideoAvancado(
                             }
                         )
                     }
-                    .pointerInput(arquivo, duracaoMs, volumeAtual) {
+                    .pointerInput(arquivo, duracaoMs) {
                         detectDragGestures(
                             onDragStart = {
                                 acumBrilho = 0f
-                                volumeAcumuladorPx = 0f
+                                acumVolumePx = 0f
                                 acumSeekMs = 0
                                 gestoHorizontalAtivo = false
                             },
@@ -656,7 +778,6 @@ fun ReprodutorVideoAvancado(
                                 val dx = dragAmount.x
                                 val dy = dragAmount.y
 
-                                // Se o movimento horizontal for claramente maior, ajusta tempo do vídeo
                                 if (!gestoHorizontalAtivo && abs(dx) > abs(dy) * 1.3f && abs(dx) > 6f) {
                                     gestoHorizontalAtivo = true
                                 }
@@ -681,14 +802,14 @@ fun ReprodutorVideoAvancado(
                                         }
                                         feedbackGesto = "☀️ Brilho: ${(novoBrilho * 100).toInt()}%"
                                     } else {
-                                        // Sensibilidade maior: a cada ~28px de arraste já altera 1 nível de volume
-                                        volumeAcumuladorPx += -dy
-                                        val passos = (volumeAcumuladorPx / 28f).toInt()
+                                        acumVolumePx += -dy
+                                        val passos = (acumVolumePx / 22f).toInt()
                                         if (passos != 0) {
-                                            val novoVol = (volumeAtual + passos).coerceIn(0, volumeMaximo)
+                                            val volSistema = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                            val novoVol = (volSistema + passos).coerceIn(0, volumeMaximo)
                                             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, novoVol, 0)
                                             volumeAtual = novoVol
-                                            volumeAcumuladorPx -= passos * 28f
+                                            acumVolumePx -= passos * 22f
                                             val pct = ((novoVol.toFloat() / volumeMaximo) * 100).toInt()
                                             feedbackGesto = "🔊 Volume: $pct%"
                                         }
@@ -725,7 +846,10 @@ fun ReprodutorVideoAvancado(
                     .padding(horizontal = 6.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onVoltar) {
+                IconButton(onClick = {
+                    pararAudioBackground()
+                    onVoltar()
+                }) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Voltar", tint = Color.White)
                 }
                 Text(
@@ -740,7 +864,7 @@ fun ReprodutorVideoAvancado(
                 IconButton(onClick = { capturarTelaVideo() }) {
                     Icon(Icons.Rounded.CameraAlt, contentDescription = "Capturar tela", tint = Color(0xFF4DB6AC))
                 }
-                IconButton(onClick = { atualizarParamsPip(autoEnter = true) }) {
+                IconButton(onClick = { entrarPictureInPicture() }) {
                     Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "Janela flutuante", tint = Color(0xFFFFCA28))
                 }
                 IconButton(onClick = onAbrirExterno) {
