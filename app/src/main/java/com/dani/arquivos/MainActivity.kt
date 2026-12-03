@@ -26,10 +26,15 @@ import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -45,6 +50,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
@@ -73,6 +79,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
+import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
@@ -81,17 +88,27 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlin.math.abs
 
 private val EXTENSOES_VIDEO = setOf("mp4", "mkv", "avi", "mov", "3gp", "webm", "m4v")
 private val EXTENSOES_IMAGEM = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic")
 private val EXTENSOES_AUDIO = setOf("mp3", "wav", "ogg", "m4a", "flac", "aac", "opus")
 private val EXTENSOES_TEXTO = setOf("txt", "md", "json", "xml", "csv", "log", "kt", "java", "py", "html", "css", "js", "ini", "cfg")
+
+private enum class ModoTransferencia { COPIAR, MOVER }
+
+private data class OperacaoPendente(
+    val itens: List<File>,
+    val modo: ModoTransferencia
+)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -126,20 +143,71 @@ enum class CategoriaItem(
 @Composable
 fun AppArquivos() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val raizInterna = Environment.getExternalStorageDirectory()
 
     var pastaAtual by remember { mutableStateOf<File?>(null) }
+    var abrindoLixeira by remember { mutableStateOf(false) }
+    var arvoreOtgUri by remember { mutableStateOf<Uri?>(null) }
     var arquivoAberto by remember { mutableStateOf<File?>(null) }
     var listaArquivosContexto by remember { mutableStateOf<List<File>>(emptyList()) }
     var colunasGrade by remember { mutableIntStateOf(5) }
     var filtroExtensoes by remember { mutableStateOf<Set<String>?>(null) }
     var tituloFiltro by remember { mutableStateOf<String?>(null) }
+    var versaoLista by remember { mutableIntStateOf(0) }
 
-    val espaco = remember { obterEspacoArmazenamento() }
+    val espaco = remember(versaoLista) { obterEspacoArmazenamento() }
+
+    val seletorOtg = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+            arvoreOtgUri = uri
+            abrindoLixeira = false
+            filtroExtensoes = null
+            tituloFiltro = null
+            pastaAtual = null
+            Toast.makeText(context, "Armazenamento / OTG conectado", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val seletorArquivoOtgFallback = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(intent, "Abrir arquivo OTG"))
+            } catch (_: Exception) {
+                Toast.makeText(context, "Arquivo selecionado no OTG", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun abrirSeletorOtg() {
+        try {
+            seletorOtg.launch(null)
+        } catch (_: Exception) {
+            seletorArquivoOtgFallback.launch(arrayOf("*/*"))
+        }
+    }
 
     val voltarUmNivel: () -> Unit = {
         if (arquivoAberto != null) {
             arquivoAberto = null
+        } else if (abrindoLixeira) {
+            abrindoLixeira = false
+        } else if (arvoreOtgUri != null) {
+            arvoreOtgUri = null
         } else {
             val atual = pastaAtual
             val pai = atual?.parentFile
@@ -153,7 +221,7 @@ fun AppArquivos() {
         }
     }
 
-    BackHandler(enabled = arquivoAberto != null || pastaAtual != null) {
+    BackHandler(enabled = arquivoAberto != null || abrindoLixeira || arvoreOtgUri != null || pastaAtual != null) {
         voltarUmNivel()
     }
 
@@ -183,16 +251,43 @@ fun AppArquivos() {
                     onAbrirExterno = { abrirArquivoExterno(context, arquivoAberto!!) }
                 )
             }
+            abrindoLixeira -> {
+                TelaLixeira(
+                    onVoltar = {
+                        abrindoLixeira = false
+                        versaoLista++
+                    },
+                    onAtualizado = { versaoLista++ }
+                )
+            }
+            arvoreOtgUri != null -> {
+                TelaExploradorOtg(
+                    arvoreUri = arvoreOtgUri!!,
+                    onTrocarOtg = { abrirSeletorOtg() },
+                    onVoltar = { arvoreOtgUri = null }
+                )
+            }
             pastaAtual == null -> {
                 TelaInicial(
                     espacoUsadoGb = espaco.first,
                     espacoTotalGb = espaco.second,
+                    temOtgConectado = arvoreOtgUri != null,
                     onAbrirArmazenamentoInterno = {
+                        abrindoLixeira = false
+                        arvoreOtgUri = null
                         filtroExtensoes = null
                         tituloFiltro = null
                         pastaAtual = raizInterna
                     },
+                    onAbrirOtg = { abrirSeletorOtg() },
+                    onAbrirLixeira = {
+                        arvoreOtgUri = null
+                        pastaAtual = null
+                        abrindoLixeira = true
+                    },
                     onAbrirCategoria = { cat ->
+                        abrindoLixeira = false
+                        arvoreOtgUri = null
                         when (cat) {
                             CategoriaItem.DOWNLOADS -> {
                                 filtroExtensoes = null
@@ -236,6 +331,7 @@ fun AppArquivos() {
                     tituloPersonalizado = tituloFiltro,
                     extensoesFiltro = filtroExtensoes,
                     colunas = colunasGrade,
+                    versaoLista = versaoLista,
                     onAlterarColunas = { novasColunas -> colunasGrade = novasColunas },
                     onNavegarPasta = { destino ->
                         filtroExtensoes = null
@@ -251,10 +347,1345 @@ fun AppArquivos() {
                             arquivoAberto = arquivo
                         }
                     },
-                    onVoltar = voltarUmNivel
+                    onVoltar = voltarUmNivel,
+                    onListaAlterada = { versaoLista++ }
                 )
             }
         }
+    }
+}
+
+@Composable
+fun TelaInicial(
+    espacoUsadoGb: Float,
+    espacoTotalGb: Float,
+    temOtgConectado: Boolean,
+    onAbrirArmazenamentoInterno: () -> Unit,
+    onAbrirOtg: () -> Unit,
+    onAbrirLixeira: () -> Unit,
+    onAbrirCategoria: (CategoriaItem) -> Unit,
+    onAbrirGoogleDrive: () -> Unit,
+    onPedirPermissaoTotal: () -> Unit
+) {
+    val porcentagem = if (espacoTotalGb > 0f) (espacoUsadoGb / espacoTotalGb).coerceIn(0f, 1f) else 0f
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(top = 16.dp, bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        item {
+            Text(
+                text = "Meus Arquivos",
+                color = Color.White,
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1E)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    CategoriaItem.entries.chunked(2).forEach { linha ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            linha.forEach { cat ->
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable { onAbrirCategoria(cat) }
+                                        .padding(vertical = 4.dp, horizontal = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .background(cat.corFundo, CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = cat.icone,
+                                            contentDescription = cat.titulo,
+                                            tint = cat.corIcone,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = cat.titulo,
+                                        color = Color.White,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Text(
+                text = "Armazenamento",
+                color = Color(0xFF9E9EA8),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(start = 4.dp)
+            )
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1E)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(vertical = 8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onAbrirArmazenamentoInterno() }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Smartphone,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Armazenamento interno",
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "${(porcentagem * 100).toInt()}% usados",
+                                color = Color(0xFF64B5F6),
+                                fontSize = 13.sp
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                text = "${"%.1f".format(espacoUsadoGb)} GB / ${"%.0f".format(espacoTotalGb)} GB",
+                                color = Color(0xFFD0D0D8),
+                                fontSize = 12.sp
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            LinearProgressIndicator(
+                                progress = { porcentagem },
+                                modifier = Modifier
+                                    .width(96.dp)
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                                color = Color(0xFF64B5F6),
+                                trackColor = Color(0xFF2E2E36)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(
+                        color = Color(0xFF28282E),
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onAbrirOtg() }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Usb,
+                            contentDescription = null,
+                            tint = Color(0xFF4DB6AC),
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Pen drive / USB OTG",
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (temOtgConectado) "OTG ativo • Toque para escolher pasta/unidade" else "Conectar ou abrir pen drive OTG",
+                                color = Color(0xFF9E9EA8),
+                                fontSize = 13.sp
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            tint = Color(0xFF7A7A86)
+                        )
+                    }
+
+                    HorizontalDivider(
+                        color = Color(0xFF28282E),
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onAbrirGoogleDrive() }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Cloud,
+                            contentDescription = null,
+                            tint = Color(0xFFFFCA28),
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Google Drive",
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Abrir arquivos na nuvem",
+                                color = Color(0xFF9E9EA8),
+                                fontSize = 13.sp
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            tint = Color(0xFF7A7A86)
+                        )
+                    }
+
+                    HorizontalDivider(
+                        color = Color(0xFF28282E),
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onPedirPermissaoTotal() }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            tint = Color(0xFF90CAF9),
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Text(
+                            text = "Permitir acesso total às pastas",
+                            color = Color(0xFF90CAF9),
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            Text(
+                text = "Utilitários",
+                color = Color(0xFF9E9EA8),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(start = 4.dp)
+            )
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1E)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onAbrirLixeira() }
+                        .padding(horizontal = 16.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(26.dp)
+                    )
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Text(
+                        text = "Lixeira",
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = Color(0xFF7A7A86)
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun pastaLixeira(context: Context): File {
+    val dir = File(context.filesDir, "lixeira_itens")
+    if (!dir.exists()) dir.mkdirs()
+    return dir
+}
+
+private fun pastaMetaLixeira(context: Context): File {
+    val dir = File(context.filesDir, "lixeira_meta")
+    if (!dir.exists()) dir.mkdirs()
+    return dir
+}
+
+private fun moverParaLixeira(context: Context, item: File): Boolean {
+    return try {
+        val lixeira = pastaLixeira(context)
+        val metaDir = pastaMetaLixeira(context)
+        val idUnico = "${System.currentTimeMillis()}_${item.name}"
+        val destino = File(lixeira, idUnico)
+        if (!copiarRecursivo(item, destino)) return false
+        apagarRecursivo(item)
+        File(metaDir, "$idUnico.path").writeText(item.absolutePath)
+        true
+    } catch (_: Exception) {
+        false
+    }
+}
+
+private fun restaurarDaLixeira(context: Context, itemNaLixeira: File): Boolean {
+    return try {
+        val metaFile = File(pastaMetaLixeira(context), "${itemNaLixeira.name}.path")
+        val caminhoOriginal = if (metaFile.exists()) metaFile.readText().trim() else ""
+        val nomeOriginal = itemNaLixeira.name.substringAfter("_", itemNaLixeira.name)
+        val destinoOriginal = if (caminhoOriginal.isNotEmpty()) {
+            File(caminhoOriginal)
+        } else {
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), nomeOriginal)
+        }
+        destinoOriginal.parentFile?.let { if (!it.exists()) it.mkdirs() }
+        val destinoFinal = if (destinoOriginal.exists()) {
+            File(destinoOriginal.parentFile, "RESTAURADO_${destinoOriginal.name}")
+        } else {
+            destinoOriginal
+        }
+        if (!copiarRecursivo(itemNaLixeira, destinoFinal)) return false
+        apagarRecursivo(itemNaLixeira)
+        if (metaFile.exists()) metaFile.delete()
+        true
+    } catch (_: Exception) {
+        false
+    }
+}
+
+private fun excluirDefinitivamenteDaLixeira(context: Context, itemNaLixeira: File): Boolean {
+    val metaFile = File(pastaMetaLixeira(context), "${itemNaLixeira.name}.path")
+    if (metaFile.exists()) metaFile.delete()
+    return apagarRecursivo(itemNaLixeira)
+}
+
+@Composable
+fun TelaLixeira(
+    onVoltar: () -> Unit,
+    onAtualizado: () -> Unit
+) {
+    val context = LocalContext.current
+    var tick by remember { mutableIntStateOf(0) }
+    val itens = remember(tick) {
+        pastaLixeira(context).listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
+    }
+    var selecionados by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onVoltar) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Voltar", tint = Color.White)
+            }
+            Text(
+                text = if (selecionados.isNotEmpty()) "${selecionados.size} na lixeira" else "Lixeira",
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f)
+            )
+            if (itens.isNotEmpty()) {
+                TextButton(
+                    onClick = {
+                        val alvos = if (selecionados.isEmpty()) itens else itens.filter { it.absolutePath in selecionados }
+                        var okCount = 0
+                        alvos.forEach { if (restaurarDaLixeira(context, it)) okCount++ }
+                        selecionados = emptySet()
+                        tick++
+                        onAtualizado()
+                        Toast.makeText(context, "$okCount item(ns) restaurado(s)", Toast.LENGTH_SHORT).show()
+                    }
+                ) {
+                    Text("Restaurar", color = Color(0xFF64B5F6), fontWeight = FontWeight.SemiBold)
+                }
+                TextButton(
+                    onClick = {
+                        val alvos = if (selecionados.isEmpty()) itens else itens.filter { it.absolutePath in selecionados }
+                        alvos.forEach { excluirDefinitivamenteDaLixeira(context, it) }
+                        selecionados = emptySet()
+                        tick++
+                        onAtualizado()
+                        Toast.makeText(context, "Removido(s) permanentemente", Toast.LENGTH_SHORT).show()
+                    }
+                ) {
+                    Text("Esvaziar", color = Color(0xFFEF5350), fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        if (itens.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = "A lixeira está vazia",
+                    color = Color(0xFF8E8E98),
+                    fontSize = 15.sp
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(itens, key = { it.absolutePath }) { item ->
+                    val marcado = item.absolutePath in selecionados
+                    val nomeLimpo = item.name.substringAfter("_", item.name)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (marcado) Color(0xFF262A38) else Color(0xFF1A1A1E))
+                            .clickable {
+                                selecionados = if (marcado) selecionados - item.absolutePath else selecionados + item.absolutePath
+                            }
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (marcado) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                            contentDescription = null,
+                            tint = if (marcado) Color(0xFF64B5F6) else Color(0xFF8E8E98)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = nomeLimpo,
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = formatarTamanho(calcularTamanhoArquivoOuPasta(item)),
+                                color = Color(0xFF9E9EA8),
+                                fontSize = 12.sp
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                if (restaurarDaLixeira(context, item)) {
+                                    selecionados = selecionados - item.absolutePath
+                                    tick++
+                                    onAtualizado()
+                                    Toast.makeText(context, "Restaurado: $nomeLimpo", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Rounded.Restore, contentDescription = "Restaurar", tint = Color(0xFF81C784))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun TelaExploradorOtg(
+    arvoreUri: Uri,
+    onTrocarOtg: () -> Unit,
+    onVoltar: () -> Unit
+) {
+    val context = LocalContext.current
+    var pastaAtualDoc by remember(arvoreUri) {
+        mutableStateOf<DocumentFile?>(DocumentFile.fromTreeUri(context, arvoreUri))
+    }
+    var tick by remember { mutableIntStateOf(0) }
+    val filhos = remember(pastaAtualDoc, tick) {
+        pastaAtualDoc?.listFiles()
+            ?.sortedWith(compareBy<DocumentFile> { !it.isDirectory }.thenBy { (it.name ?: "").lowercase() })
+            ?: emptyList()
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = {
+                    val pai = pastaAtualDoc?.parentFile
+                    if (pai != null && pai.canRead()) pastaAtualDoc = pai else onVoltar()
+                }
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Voltar", tint = Color.White)
+            }
+            Text(
+                text = pastaAtualDoc?.name ?: "Pen drive OTG",
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = onTrocarOtg) {
+                Text("Trocar OTG", color = Color(0xFF4DB6AC), fontSize = 12.sp)
+            }
+        }
+
+        if (filhos.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = "Pasta vazia ou sem itens visíveis no OTG",
+                    color = Color(0xFF8E8E98),
+                    fontSize = 14.sp
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(filhos, key = { it.uri.toString() }) { doc ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF1A1A1E))
+                            .clickable {
+                                if (doc.isDirectory) {
+                                    pastaAtualDoc = doc
+                                } else {
+                                    try {
+                                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                                            setDataAndType(doc.uri, doc.type ?: "*/*")
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(intent, "Abrir arquivo OTG"))
+                                    } catch (_: Exception) {
+                                        Toast.makeText(context, "Não foi possível abrir ${doc.name}", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (doc.isDirectory) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
+                            contentDescription = null,
+                            tint = if (doc.isDirectory) Color(0xFFFFC107) else Color(0xFF4DB6AC),
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = doc.name ?: "Sem nome",
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (!doc.isDirectory) {
+                                Text(
+                                    text = formatarTamanho(doc.length()),
+                                    color = Color(0xFF9E9EA8),
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun TelaExplorador(
+    pastaAtual: File,
+    tituloPersonalizado: String?,
+    extensoesFiltro: Set<String>?,
+    colunas: Int,
+    versaoLista: Int,
+    onAlterarColunas: (Int) -> Unit,
+    onNavegarPasta: (File) -> Unit,
+    onAbrirArquivo: (File, List<File>) -> Unit,
+    onVoltar: () -> Unit,
+    onListaAlterada: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var tickLocal by remember { mutableIntStateOf(0) }
+    val itens = remember(pastaAtual, extensoesFiltro, versaoLista, tickLocal) {
+        listarItens(pastaAtual, extensoesFiltro)
+    }
+    val formatoData = remember { SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()) }
+
+    var selecionados by remember(pastaAtual, extensoesFiltro) { mutableStateOf<Set<String>>(emptySet()) }
+    var operacaoPendente by remember { mutableStateOf<OperacaoPendente?>(null) }
+    var mostrarMenuMais by remember { mutableStateOf(false) }
+    var mostrarDialogoRenomear by remember { mutableStateOf(false) }
+    var arquivoDetalhes by remember { mutableStateOf<File?>(null) }
+
+    val itensSelecionados = remember(itens, selecionados) {
+        itens.filter { it.absolutePath in selecionados }
+    }
+    val modoSelecao = selecionados.isNotEmpty()
+
+    fun alternarSelecao(item: File) {
+        val path = item.absolutePath
+        selecionados = if (path in selecionados) selecionados - path else selecionados + path
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (modoSelecao) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF181820))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val todosSelecionados = itens.isNotEmpty() && selecionados.size == itens.size
+                Column(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            selecionados = if (todosSelecionados) emptySet() else itens.map { it.absolutePath }.toSet()
+                        }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = if (todosSelecionados) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                        contentDescription = "Todos",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text("Todos", color = Color.White, fontSize = 10.sp)
+                }
+
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "${selecionados.size} selecionados",
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+
+                TextButton(onClick = { selecionados = emptySet() }) {
+                    Text("Cancelar", color = Color.White, fontWeight = FontWeight.Medium)
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onVoltar) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "Voltar",
+                        tint = Color.White
+                    )
+                }
+                Text(
+                    text = tituloPersonalizado ?: pastaAtual.name.ifEmpty { "Armazenamento" },
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+
+                listOf(1, 4, 5).forEach { opcao ->
+                    val ativo = colunas == opcao
+                    TextButton(
+                        onClick = { onAlterarColunas(opcao) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .padding(horizontal = 2.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (ativo) Color(0xFF2A2A34) else Color.Transparent)
+                    ) {
+                        Text(
+                            text = if (opcao == 1) "Lista" else "${opcao}x${opcao}",
+                            color = if (ativo) Color(0xFFFFCA28) else Color(0xFF9E9EA8),
+                            fontSize = 12.sp,
+                            fontWeight = if (ativo) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+        }
+
+        if (operacaoPendente != null) {
+            val op = operacaoPendente!!
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF212B3B))
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${if (op.modo == ModoTransferencia.MOVER) "Mover" else "Copiar"} ${op.itens.size} item(ns) para ${pastaAtual.name.ifEmpty { "aqui" }}?",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) {
+                                var sucessos = 0
+                                for (origem in op.itens) {
+                                    val alvo = File(pastaAtual, origem.name)
+                                    if (origem.absolutePath == alvo.absolutePath) continue
+                                    val destinoFinal = if (alvo.exists()) {
+                                        File(pastaAtual, "COPIA_${origem.name}")
+                                    } else {
+                                        alvo
+                                    }
+                                    if (copiarRecursivo(origem, destinoFinal)) {
+                                        if (op.modo == ModoTransferencia.MOVER) {
+                                            apagarRecursivo(origem)
+                                        }
+                                        sucessos++
+                                    }
+                                }
+                                sucessos > 0
+                            }
+                            operacaoPendente = null
+                            tickLocal++
+                            onListaAlterada()
+                            Toast.makeText(
+                                context,
+                                if (ok) "Concluído!" else "Nada foi movido/copiado",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                ) {
+                    Text("Colar aqui", color = Color(0xFF64B5F6), fontWeight = FontWeight.Bold)
+                }
+                TextButton(onClick = { operacaoPendente = null }) {
+                    Text("Cancelar", color = Color(0xFFD0D0D8))
+                }
+            }
+        }
+
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (itens.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "Nenhum item encontrado aqui",
+                        color = Color(0xFF8E8E98),
+                        fontSize = 14.sp
+                    )
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(colunas),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 84.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(itens, key = { it.absolutePath }) { item ->
+                        val isDir = item.isDirectory
+                        val marcado = item.absolutePath in selecionados
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (marcado) Color(0xFF242838) else Color.Transparent)
+                                .then(
+                                    if (marcado) Modifier.border(1.dp, Color(0xFF64B5F6), RoundedCornerShape(10.dp))
+                                    else Modifier
+                                )
+                                .combinedClickable(
+                                    onClick = {
+                                        if (modoSelecao) {
+                                            alternarSelecao(item)
+                                        } else if (isDir) {
+                                            onNavegarPasta(item)
+                                        } else {
+                                            onAbrirArquivo(item, itens)
+                                        }
+                                    },
+                                    onLongClick = {
+                                        alternarSelecao(item)
+                                    }
+                                )
+                                .padding(4.dp),
+                            horizontalAlignment = if (colunas == 1) Alignment.Start else Alignment.CenterHorizontally
+                        ) {
+                            Box(contentAlignment = Alignment.TopStart) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = if (colunas == 1) Arrangement.Start else Arrangement.Center
+                                ) {
+                                    if (!isDir) {
+                                        val tamThumb = when {
+                                            colunas == 1 -> 48.dp
+                                            colunas >= 5 -> 54.dp
+                                            else -> 68.dp
+                                        }
+                                        MiniaturaArquivo(
+                                            file = item,
+                                            modifier = Modifier.size(tamThumb)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Folder,
+                                            contentDescription = null,
+                                            tint = Color(0xFFFFC107),
+                                            modifier = Modifier.size(
+                                                when {
+                                                    colunas == 1 -> 36.dp
+                                                    colunas >= 5 -> 38.dp
+                                                    else -> 46.dp
+                                                }
+                                            )
+                                        )
+                                    }
+                                    if (colunas == 1) {
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column {
+                                            Text(
+                                                text = item.name,
+                                                color = Color.White,
+                                                fontSize = 14.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = formatoData.format(Date(item.lastModified())),
+                                                color = Color(0xFF8E8E98),
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (modoSelecao) {
+                                    Icon(
+                                        imageVector = if (marcado) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                                        contentDescription = null,
+                                        tint = if (marcado) Color(0xFF64B5F6) else Color(0xCCFFFFFF),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+
+                            if (colunas > 1) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = item.name,
+                                    color = Color.White,
+                                    fontSize = if (colunas >= 5) 10.sp else 12.sp,
+                                    lineHeight = if (colunas >= 5) 12.sp else 15.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                                if (colunas < 5) {
+                                    Text(
+                                        text = formatoData.format(Date(item.lastModified())),
+                                        color = Color(0xFF8E8E98),
+                                        fontSize = 10.sp,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (modoSelecao) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(Color(0xFF1A1A22))
+                        .padding(vertical = 8.dp, horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    AcaoBarraInferior(
+                        icone = Icons.AutoMirrored.Rounded.DriveFileMove,
+                        rotulo = "Mover",
+                        onClick = {
+                            operacaoPendente = OperacaoPendente(itensSelecionados, ModoTransferencia.MOVER)
+                            selecionados = emptySet()
+                            Toast.makeText(context, "Navegue até a pasta destino e toque em Colar aqui", Toast.LENGTH_LONG).show()
+                        }
+                    )
+                    AcaoBarraInferior(
+                        icone = Icons.Rounded.ContentCopy,
+                        rotulo = "Copiar",
+                        onClick = {
+                            operacaoPendente = OperacaoPendente(itensSelecionados, ModoTransferencia.COPIAR)
+                            selecionados = emptySet()
+                            Toast.makeText(context, "Navegue até a pasta destino e toque em Colar aqui", Toast.LENGTH_LONG).show()
+                        }
+                    )
+                    AcaoBarraInferior(
+                        icone = Icons.Rounded.Share,
+                        rotulo = "Comp...",
+                        onClick = {
+                            compartilharArquivos(context, itensSelecionados)
+                        }
+                    )
+                    AcaoBarraInferior(
+                        icone = Icons.Rounded.DeleteOutline,
+                        rotulo = "Excluir",
+                        onClick = {
+                            scope.launch {
+                                val movidos = withContext(Dispatchers.IO) {
+                                    itensSelecionados.count { moverParaLixeira(context, it) }
+                                }
+                                selecionados = emptySet()
+                                tickLocal++
+                                onListaAlterada()
+                                Toast.makeText(context, "$movidos item(ns) enviado(s) para a Lixeira", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    )
+                    AcaoBarraInferior(
+                        icone = Icons.Rounded.MoreVert,
+                        rotulo = "Mais",
+                        onClick = { mostrarMenuMais = true }
+                    )
+                }
+            }
+        }
+    }
+
+    if (mostrarMenuMais && itensSelecionados.isNotEmpty()) {
+        ModalBottomSheet(
+            onDismissRequest = { mostrarMenuMais = false },
+            containerColor = Color(0xFF23232A)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 24.dp)
+            ) {
+                ItemMenuAcao("Copiar para a área de transferência") {
+                    mostrarMenuMais = false
+                    operacaoPendente = OperacaoPendente(itensSelecionados, ModoTransferencia.COPIAR)
+                    selecionados = emptySet()
+                    Toast.makeText(context, "Pronto para colar na pasta destino", Toast.LENGTH_SHORT).show()
+                }
+                ItemMenuAcao("Detalhes") {
+                    mostrarMenuMais = false
+                    arquivoDetalhes = itensSelecionados.first()
+                }
+                ItemMenuAcao("Renomear") {
+                    mostrarMenuMais = false
+                    mostrarDialogoRenomear = true
+                }
+                ItemMenuAcao("Compactar") {
+                    mostrarMenuMais = false
+                    scope.launch {
+                        val zipCriado = withContext(Dispatchers.IO) {
+                            compactarParaZip(pastaAtual, itensSelecionados)
+                        }
+                        selecionados = emptySet()
+                        tickLocal++
+                        onListaAlterada()
+                        Toast.makeText(
+                            context,
+                            if (zipCriado != null) "Compactado em ${zipCriado.name}" else "Falha ao compactar",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
+
+    if (mostrarDialogoRenomear && itensSelecionados.isNotEmpty()) {
+        DialogoRenomearItens(
+            itens = itensSelecionados,
+            onFechar = { mostrarDialogoRenomear = false },
+            onConcluir = { mensagem ->
+                mostrarDialogoRenomear = false
+                selecionados = emptySet()
+                tickLocal++
+                onListaAlterada()
+                Toast.makeText(context, mensagem, Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    if (arquivoDetalhes != null) {
+        val det = arquivoDetalhes!!
+        AlertDialog(
+            onDismissRequest = { arquivoDetalhes = null },
+            containerColor = Color(0xFF1E1E26),
+            title = { Text("Detalhes", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Nome: ${det.name}", color = Color.White, fontSize = 13.sp)
+                    Text("Tipo: ${if (det.isDirectory) "Pasta" else det.extension.uppercase().ifEmpty { "Arquivo" }}", color = Color(0xFFD0D0D8), fontSize = 13.sp)
+                    Text("Tamanho: ${formatarTamanho(calcularTamanhoArquivoOuPasta(det))}", color = Color(0xFFD0D0D8), fontSize = 13.sp)
+                    Text("Modificado: ${SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(det.lastModified()))}", color = Color(0xFFD0D0D8), fontSize = 13.sp)
+                    Text("Caminho: ${det.absolutePath}", color = Color(0xFF9E9EA8), fontSize = 12.sp)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { arquivoDetalhes = null }) {
+                    Text("Fechar", color = Color(0xFF64B5F6))
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun AcaoBarraInferior(
+    icone: ImageVector,
+    rotulo: String,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(icone, contentDescription = rotulo, tint = Color.White, modifier = Modifier.size(22.dp))
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(rotulo, color = Color.White, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun ItemMenuAcao(titulo: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text = titulo, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun DialogoRenomearItens(
+    itens: List<File>,
+    onFechar: () -> Unit,
+    onConcluir: (String) -> Unit
+) {
+    val emLote = itens.size > 1
+    var abaModo by remember { mutableIntStateOf(0) } // 0 = Adicionar texto, 1 = Formato
+    var textoInserido by remember { mutableStateOf(if (emLote) "." else itens.first().nameWithoutExtension) }
+    var noInicio by remember { mutableStateOf(true) }
+    var formatoBase by remember { mutableStateOf("item") }
+
+    val exemploPreview = remember(itens, abaModo, textoInserido, noInicio, formatoBase) {
+        val primeiro = itens.first()
+        if (!emLote) {
+            val ext = primeiro.extension
+            if (primeiro.isDirectory || ext.isEmpty()) textoInserido else "$textoInserido.$ext"
+        } else if (abaModo == 0) {
+            if (noInicio) "$textoInserido${primeiro.name}"
+            else {
+                val base = primeiro.nameWithoutExtension
+                val ext = primeiro.extension
+                if (ext.isEmpty()) "$base$textoInserido" else "$base$textoInserido.$ext"
+            }
+        } else {
+            val ext = primeiro.extension
+            if (ext.isEmpty()) "${formatoBase}_1" else "${formatoBase}_1.$ext"
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onFechar,
+        containerColor = Color(0xFF23232A),
+        title = {
+            Text(
+                text = if (emLote) "Renomear ${itens.size} itens" else "Renomear item",
+                color = Color.White,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (emLote) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = abaModo == 0,
+                            onClick = { abaModo = 0 },
+                            label = { Text("Adicionar texto", fontSize = 12.sp) }
+                        )
+                        FilterChip(
+                            selected = abaModo == 1,
+                            onClick = { abaModo = 1 },
+                            label = { Text("Formato", fontSize = 12.sp) }
+                        )
+                    }
+                }
+
+                if (!emLote || abaModo == 0) {
+                    OutlinedTextField(
+                        value = textoInserido,
+                        onValueChange = { textoInserido = it },
+                        singleLine = true,
+                        placeholder = {
+                            Text(if (emLote) "Ex.: . para ocultar ou prefixo" else "Novo nome")
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = formatoBase,
+                        onValueChange = { formatoBase = it.ifBlank { "item" } },
+                        singleLine = true,
+                        label = { Text("Nome base (ex.: foto)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Text(
+                    text = "Exemplo: $exemploPreview",
+                    color = Color(0xFF90CAF9),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                if (emLote && abaModo == 0) {
+                    Text("Localização", color = Color(0xFFD0D0D8), fontSize = 12.sp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable { noInicio = true }
+                    ) {
+                        RadioButton(selected = noInicio, onClick = { noInicio = true })
+                        Text("Início do nome", color = Color.White, fontSize = 13.sp)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable { noInicio = false }
+                    ) {
+                        RadioButton(selected = !noInicio, onClick = { noInicio = false })
+                        Text("Final do nome", color = Color.White, fontSize = 13.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    var alterados = 0
+                    if (!emLote) {
+                        val unico = itens.first()
+                        val limpo = textoInserido.trim()
+                        if (limpo.isNotEmpty()) {
+                            val ext = unico.extension
+                            val novoNome = if (unico.isDirectory || ext.isEmpty() || limpo.endsWith(".$ext")) {
+                                limpo
+                            } else {
+                                "$limpo.$ext"
+                            }
+                            val destino = File(unico.parentFile, novoNome)
+                            if (unico.renameTo(destino)) alterados = 1
+                        }
+                    } else {
+                        itens.forEachIndexed { idx, item ->
+                            val novoNome = if (abaModo == 0) {
+                                if (noInicio) "$textoInserido${item.name}"
+                                else {
+                                    val base = item.nameWithoutExtension
+                                    val ext = item.extension
+                                    if (ext.isEmpty()) "$base$textoInserido" else "$base$textoInserido.$ext"
+                                }
+                            } else {
+                                val ext = item.extension
+                                if (ext.isEmpty()) "${formatoBase}_${idx + 1}"
+                                else "${formatoBase}_${idx + 1}.$ext"
+                            }
+                            val destino = File(item.parentFile, novoNome)
+                            if (item.renameTo(destino)) alterados++
+                        }
+                    }
+                    onConcluir("$alterados item(ns) renomeado(s)")
+                }
+            ) {
+                Text("Renomear", color = Color(0xFF64B5F6), fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onFechar) {
+                Text("Cancelar", color = Color(0xFFD0D0D8))
+            }
+        }
+    )
+}
+
+private fun copiarRecursivo(origem: File, destino: File): Boolean {
+    return try {
+        if (origem.isDirectory) {
+            if (!destino.exists() && !destino.mkdirs()) return false
+            val filhos = origem.listFiles() ?: return true
+            for (filho in filhos) {
+                if (!copiarRecursivo(filho, File(destino, filho.name))) return false
+            }
+            true
+        } else {
+            destino.parentFile?.let { if (!it.exists()) it.mkdirs() }
+            FileInputStream(origem).use { entrada ->
+                FileOutputStream(destino).use { saida ->
+                    entrada.copyTo(saida)
+                }
+            }
+            true
+        }
+    } catch (_: Exception) {
+        false
+    }
+}
+
+private fun apagarRecursivo(alvo: File): Boolean {
+    return try {
+        if (alvo.isDirectory) {
+            alvo.listFiles()?.forEach { apagarRecursivo(it) }
+        }
+        alvo.delete()
+    } catch (_: Exception) {
+        false
+    }
+}
+
+private fun calcularTamanhoArquivoOuPasta(alvo: File): Long {
+    if (!alvo.exists()) return 0L
+    if (alvo.isFile) return alvo.length()
+    var total = 0L
+    alvo.listFiles()?.forEach { total += calcularTamanhoArquivoOuPasta(it) }
+    return total
+}
+
+private fun compactarParaZip(pastaDestino: File, itens: List<File>): File? {
+    return try {
+        val nomeZip = "Compactado_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}.zip"
+        val destinoZip = File(pastaDestino, nomeZip)
+        ZipOutputStream(FileOutputStream(destinoZip)).use { zos ->
+            fun adicionarAoZip(f: File, basePath: String) {
+                val entradaNome = if (basePath.isEmpty()) f.name else "$basePath/${f.name}"
+                if (f.isDirectory) {
+                    f.listFiles()?.forEach { adicionarAoZip(it, entradaNome) }
+                } else {
+                    FileInputStream(f).use { fis ->
+                        zos.putNextEntry(ZipEntry(entradaNome))
+                        fis.copyTo(zos)
+                        zos.closeEntry()
+                    }
+                }
+            }
+            itens.forEach { adicionarAoZip(it, "") }
+        }
+        destinoZip
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun compartilharArquivos(context: Context, itens: List<File>) {
+    val arquivos = itens.filter { it.isFile }
+    if (arquivos.isEmpty()) {
+        Toast.makeText(context, "Selecione arquivos para compartilhar", Toast.LENGTH_SHORT).show()
+        return
+    }
+    try {
+        val uris = arquivos.map { FileProvider.getUriForFile(context, "${context.packageName}.provider", it) }
+        val intent = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = "*/*"
+                putExtra(Intent.EXTRA_STREAM, uris.first())
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "*/*"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        context.startActivity(Intent.createChooser(intent, "Compartilhar"))
+    } catch (_: Exception) {
+        Toast.makeText(context, "Não foi possível compartilhar", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -419,6 +1850,18 @@ fun ReprodutorVideoAvancado(
 
     val velocidadesDisponiveis = listOf(0.25f, 0.5f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f)
 
+    fun pararAudioBackground() {
+        usandoAudioBackground = false
+        try {
+            audioBackgroundPlayer?.let { bg ->
+                if (bg.isPlaying) bg.stop()
+                bg.release()
+            }
+        } catch (_: Exception) {
+        }
+        audioBackgroundPlayer = null
+    }
+
     fun aplicarVelocidadeNoPlayer(mp: MediaPlayer?, novaVel: Float, deveManterTocando: Boolean) {
         if (mp == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         try {
@@ -465,6 +1908,7 @@ fun ReprodutorVideoAvancado(
             }
             autoplayProximo && proximoVideo != null -> {
                 transicaoDisparada = true
+                pararAudioBackground()
                 onSelecionarVideo(proximoVideo)
             }
             else -> {
@@ -522,18 +1966,6 @@ fun ReprodutorVideoAvancado(
             }
         } catch (_: Exception) {
         }
-    }
-
-    fun pararAudioBackground() {
-        usandoAudioBackground = false
-        try {
-            audioBackgroundPlayer?.let { bg ->
-                if (bg.isPlaying) bg.stop()
-                bg.release()
-            }
-        } catch (_: Exception) {
-        }
-        audioBackgroundPlayer = null
     }
 
     fun iniciarAudioBackground(posicaoInicialMs: Int) {
@@ -1918,220 +3350,6 @@ fun VisualizadorTexto(arquivo: File) {
 }
 
 @Composable
-fun TelaInicial(
-    espacoUsadoGb: Float,
-    espacoTotalGb: Float,
-    onAbrirArmazenamentoInterno: () -> Unit,
-    onAbrirCategoria: (CategoriaItem) -> Unit,
-    onAbrirGoogleDrive: () -> Unit,
-    onPedirPermissaoTotal: () -> Unit
-) {
-    val porcentagem = if (espacoTotalGb > 0f) (espacoUsadoGb / espacoTotalGb).coerceIn(0f, 1f) else 0f
-
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(top = 16.dp, bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
-    ) {
-        item {
-            Text(
-                text = "Meus Arquivos",
-                color = Color.White,
-                fontSize = 28.sp,
-                fontWeight = FontWeight.Bold
-            )
-        }
-
-        item {
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1E)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    CategoriaItem.entries.chunked(2).forEach { linha ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            linha.forEach { cat ->
-                                Row(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .clickable { onAbrirCategoria(cat) }
-                                        .padding(vertical = 4.dp, horizontal = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(40.dp)
-                                            .background(cat.corFundo, CircleShape),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = cat.icone,
-                                            contentDescription = cat.titulo,
-                                            tint = cat.corIcone,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Text(
-                                        text = cat.titulo,
-                                        color = Color.White,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Text(
-                text = "Armazenamento",
-                color = Color(0xFF9E9EA8),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(start = 4.dp)
-            )
-        }
-
-        item {
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1E)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(vertical = 8.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onAbrirArmazenamentoInterno() }
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Smartphone,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(28.dp)
-                        )
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Armazenamento interno",
-                                color = Color.White,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "${(porcentagem * 100).toInt()}% usados",
-                                color = Color(0xFF64B5F6),
-                                fontSize = 13.sp
-                            )
-                        }
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text(
-                                text = "${"%.1f".format(espacoUsadoGb)} GB / ${"%.0f".format(espacoTotalGb)} GB",
-                                color = Color(0xFFD0D0D8),
-                                fontSize = 12.sp
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            LinearProgressIndicator(
-                                progress = { porcentagem },
-                                modifier = Modifier
-                                    .width(96.dp)
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp)),
-                                color = Color(0xFF64B5F6),
-                                trackColor = Color(0xFF2E2E36)
-                            )
-                        }
-                    }
-
-                    HorizontalDivider(
-                        color = Color(0xFF28282E),
-                        modifier = Modifier.padding(horizontal = 16.dp)
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onAbrirGoogleDrive() }
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Cloud,
-                            contentDescription = null,
-                            tint = Color(0xFFFFCA28),
-                            modifier = Modifier.size(28.dp)
-                        )
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Google Drive",
-                                color = Color.White,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "Abrir arquivos na nuvem",
-                                color = Color(0xFF9E9EA8),
-                                fontSize = 13.sp
-                            )
-                        }
-                        Icon(
-                            imageVector = Icons.Rounded.ChevronRight,
-                            contentDescription = null,
-                            tint = Color(0xFF7A7A86)
-                        )
-                    }
-
-                    HorizontalDivider(
-                        color = Color(0xFF28282E),
-                        modifier = Modifier.padding(horizontal = 16.dp)
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onPedirPermissaoTotal() }
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.FolderOpen,
-                            contentDescription = null,
-                            tint = Color(0xFF90CAF9),
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Text(
-                            text = "Permitir acesso total às pastas",
-                            color = Color(0xFF90CAF9),
-                            fontSize = 13.sp
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun MiniaturaArquivo(file: File, modifier: Modifier = Modifier) {
     val ext = file.extension.lowercase()
     var thumb by remember(file.absolutePath) { mutableStateOf<ImageBitmap?>(null) }
@@ -2249,172 +3467,6 @@ private fun MiniaturaArquivo(file: File, modifier: Modifier = Modifier) {
                         fontWeight = FontWeight.Bold,
                         maxLines = 1
                     )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun TelaExplorador(
-    pastaAtual: File,
-    tituloPersonalizado: String?,
-    extensoesFiltro: Set<String>?,
-    colunas: Int,
-    onAlterarColunas: (Int) -> Unit,
-    onNavegarPasta: (File) -> Unit,
-    onAbrirArquivo: (File, List<File>) -> Unit,
-    onVoltar: () -> Unit
-) {
-    val itens = remember(pastaAtual, extensoesFiltro) {
-        listarItens(pastaAtual, extensoesFiltro)
-    }
-    val formatoData = remember { SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()) }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onVoltar) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "Voltar",
-                    tint = Color.White
-                )
-            }
-            Text(
-                text = tituloPersonalizado ?: pastaAtual.name.ifEmpty { "Armazenamento" },
-                color = Color.White,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-
-            listOf(1, 4, 5).forEach { opcao ->
-                val ativo = colunas == opcao
-                TextButton(
-                    onClick = { onAlterarColunas(opcao) },
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                    modifier = Modifier
-                        .padding(horizontal = 2.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (ativo) Color(0xFF2A2A34) else Color.Transparent)
-                ) {
-                    Text(
-                        text = if (opcao == 1) "Lista" else "${opcao}x${opcao}",
-                        color = if (ativo) Color(0xFFFFCA28) else Color(0xFF9E9EA8),
-                        fontSize = 12.sp,
-                        fontWeight = if (ativo) FontWeight.Bold else FontWeight.Normal
-                    )
-                }
-            }
-        }
-
-        if (itens.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    text = "Nenhum item encontrado aqui",
-                    color = Color(0xFF8E8E98),
-                    fontSize = 14.sp
-                )
-            }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(colunas),
-                contentPadding = PaddingValues(12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.fillMaxSize()
-            ) {
-                items(itens) { item ->
-                    val isDir = item.isDirectory
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable {
-                                if (isDir) {
-                                    onNavegarPasta(item)
-                                } else {
-                                    onAbrirArquivo(item, itens)
-                                }
-                            }
-                            .padding(4.dp),
-                        horizontalAlignment = if (colunas == 1) Alignment.Start else Alignment.CenterHorizontally
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = if (colunas == 1) Arrangement.Start else Arrangement.Center
-                        ) {
-                            if (!isDir) {
-                                val tamThumb = when {
-                                    colunas == 1 -> 48.dp
-                                    colunas >= 5 -> 54.dp
-                                    else -> 68.dp
-                                }
-                                MiniaturaArquivo(
-                                    file = item,
-                                    modifier = Modifier.size(tamThumb)
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.Folder,
-                                    contentDescription = null,
-                                    tint = Color(0xFFFFC107),
-                                    modifier = Modifier.size(
-                                        when {
-                                            colunas == 1 -> 36.dp
-                                            colunas >= 5 -> 38.dp
-                                            else -> 46.dp
-                                        }
-                                    )
-                                )
-                            }
-                            if (colunas == 1) {
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column {
-                                    Text(
-                                        text = item.name,
-                                        color = Color.White,
-                                        fontSize = 14.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = formatoData.format(Date(item.lastModified())),
-                                        color = Color(0xFF8E8E98),
-                                        fontSize = 11.sp
-                                    )
-                                }
-                            }
-                        }
-
-                        if (colunas > 1) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = item.name,
-                                color = Color.White,
-                                fontSize = if (colunas >= 5) 10.sp else 12.sp,
-                                lineHeight = if (colunas >= 5) 12.sp else 15.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.Center
-                            )
-                            if (colunas < 5) {
-                                Text(
-                                    text = formatoData.format(Date(item.lastModified())),
-                                    color = Color(0xFF8E8E98),
-                                    fontSize = 10.sp,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
                 }
             }
         }
