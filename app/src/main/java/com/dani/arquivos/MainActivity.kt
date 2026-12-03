@@ -582,8 +582,8 @@ fun ReprodutorVideoAvancado(
             .fillMaxSize()
             .background(Color.Black)
     ) {
+        key(arquivo.absolutePath) {
         AndroidView(
-            key = arquivo.absolutePath,
             factory = { ctx ->
                 VideoView(ctx).apply {
                     setVideoURI(Uri.fromFile(arquivo))
@@ -614,7 +614,7 @@ fun ReprodutorVideoAvancado(
             },
             modifier = Modifier.fillMaxSize()
         )
-
+}
         // Gestos de toque, arraste horizontal (tempo) e arraste vertical (brilho / volume)
         if (!emModoPip) {
             var acumBrilho = 0f
