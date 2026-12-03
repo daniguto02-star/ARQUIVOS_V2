@@ -3,15 +3,16 @@ package com.dani.arquivos
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.pdf.PdfRenderer
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -77,9 +78,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -388,9 +391,10 @@ fun ReprodutorVideoAvancado(
     var audioBackgroundPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var usandoAudioBackground by remember { mutableStateOf(false) }
 
-    var tocando by remember(arquivo) { mutableStateOf(true) }
-    var posicaoMs by remember(arquivo) { mutableIntStateOf(0) }
-    var duracaoMs by remember(arquivo) { mutableIntStateOf(1) }
+    var tocando by remember(arquivo.absolutePath) { mutableStateOf(true) }
+    var posicaoMs by remember(arquivo.absolutePath) { mutableIntStateOf(0) }
+    var duracaoMs by remember(arquivo.absolutePath) { mutableIntStateOf(1) }
+    var transicaoDisparada by remember(arquivo.absolutePath) { mutableStateOf(false) }
     var velocidade by remember { mutableFloatStateOf(1.0f) }
 
     var autoplayProximo by remember { mutableStateOf(true) }
@@ -415,35 +419,57 @@ fun ReprodutorVideoAvancado(
 
     val velocidadesDisponiveis = listOf(0.25f, 0.5f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f)
 
-    fun aplicarVelocidade(novaVel: Float) {
-        velocidade = novaVel
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            try {
-                audioBackgroundPlayer?.let { bg ->
-                    if (bg.isPlaying) {
-                        bg.playbackParams = bg.playbackParams.setSpeed(novaVel)
-                    }
-                }
-            } catch (_: Exception) {
+    fun aplicarVelocidadeNoPlayer(mp: MediaPlayer?, novaVel: Float, deveManterTocando: Boolean) {
+        if (mp == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        try {
+            val params = mp.playbackParams.setSpeed(novaVel)
+            mp.playbackParams = params
+            if (!deveManterTocando) {
+                mp.pause()
+            } else if (!mp.isPlaying) {
+                mp.start()
             }
+        } catch (_: Exception) {
         }
     }
 
+    fun aplicarVelocidade(novaVel: Float) {
+        velocidade = novaVel
+        if (usandoAudioBackground) {
+            aplicarVelocidadeNoPlayer(audioBackgroundPlayer, novaVel, tocando)
+        } else {
+            aplicarVelocidadeNoPlayer(mediaPlayerRef, novaVel, tocando)
+        }
+        feedbackGesto = "⚡ Velocidade: ${novaVel}x"
+    }
+
     fun acionarFimDoVideo() {
+        if (transicaoDisparada) return
         when {
             loopMesmoVideo -> {
                 posicaoMs = 0
                 try {
-                    videoViewRef?.seekTo(0)
-                    videoViewRef?.start()
+                    if (usandoAudioBackground) {
+                        audioBackgroundPlayer?.seekTo(0)
+                        audioBackgroundPlayer?.start()
+                    } else {
+                        videoViewRef?.seekTo(0)
+                        videoViewRef?.start()
+                        if (velocidade != 1.0f) {
+                            aplicarVelocidadeNoPlayer(mediaPlayerRef, velocidade, true)
+                        }
+                    }
                 } catch (_: Exception) {
                 }
                 tocando = true
             }
             autoplayProximo && proximoVideo != null -> {
+                transicaoDisparada = true
+                pararAudioBackground()
                 onSelecionarVideo(proximoVideo)
             }
             else -> {
+                transicaoDisparada = true
                 tocando = false
             }
         }
@@ -452,6 +478,9 @@ fun ReprodutorVideoAvancado(
     fun buscarPara(novoMs: Int, mensagem: String? = null) {
         val alvo = novoMs.coerceIn(0, duracaoMs)
         posicaoMs = alvo
+        if (alvo < duracaoMs - 700) {
+            transicaoDisparada = false
+        }
         try {
             if (usandoAudioBackground) {
                 audioBackgroundPlayer?.seekTo(alvo)
@@ -474,6 +503,9 @@ fun ReprodutorVideoAvancado(
                     tocando = false
                 } else {
                     bg.start()
+                    if (velocidade != 1.0f) {
+                        aplicarVelocidadeNoPlayer(bg, velocidade, true)
+                    }
                     tocando = true
                 }
                 return
@@ -484,6 +516,9 @@ fun ReprodutorVideoAvancado(
                 tocando = false
             } else {
                 vv.start()
+                if (velocidade != 1.0f) {
+                    aplicarVelocidadeNoPlayer(mediaPlayerRef, velocidade, true)
+                }
                 tocando = true
             }
         } catch (_: Exception) {
@@ -519,14 +554,7 @@ fun ReprodutorVideoAvancado(
                     playbackParams = playbackParams.setSpeed(velocidade)
                 }
                 setOnCompletionListener {
-                    if (loopMesmoVideo) {
-                        seekTo(0)
-                        start()
-                    } else if (autoplayProximo && proximoVideo != null) {
-                        onSelecionarVideo(proximoVideo)
-                    } else {
-                        tocando = false
-                    }
+                    acionarFimDoVideo()
                 }
                 start()
             }
@@ -578,9 +606,10 @@ fun ReprodutorVideoAvancado(
         }
     }
 
-    DisposableEffect(arquivo) {
+    DisposableEffect(arquivo.absolutePath) {
         onDispose {
             pararAudioBackground()
+            mediaPlayerRef = null
         }
     }
 
@@ -603,6 +632,9 @@ fun ReprodutorVideoAvancado(
                             }
                             if (tocando && !vv.isPlaying) {
                                 vv.start()
+                                if (velocidade != 1.0f) {
+                                    aplicarVelocidadeNoPlayer(mediaPlayerRef, velocidade, true)
+                                }
                             }
                         }
                     } catch (_: Exception) {
@@ -610,7 +642,8 @@ fun ReprodutorVideoAvancado(
                 }
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
                     val posAtual = try {
-                        videoViewRef?.currentPosition ?: posicaoMs
+                        if (usandoAudioBackground) audioBackgroundPlayer?.currentPosition ?: posicaoMs
+                        else videoViewRef?.currentPosition ?: posicaoMs
                     } catch (_: Exception) {
                         posicaoMs
                     }
@@ -639,12 +672,12 @@ fun ReprodutorVideoAvancado(
 
     LaunchedEffect(feedbackGesto) {
         if (feedbackGesto != null) {
-            delay(850)
+            delay(900)
             feedbackGesto = null
         }
     }
 
-    LaunchedEffect(arquivo, usandoAudioBackground) {
+    LaunchedEffect(arquivo.absolutePath, autoplayProximo, loopMesmoVideo, usandoAudioBackground) {
         while (true) {
             try {
                 if (usandoAudioBackground) {
@@ -652,7 +685,11 @@ fun ReprodutorVideoAvancado(
                         val dur = bg.duration
                         if (dur > 0) duracaoMs = dur
                         if (bg.isPlaying) {
-                            posicaoMs = bg.currentPosition
+                            val atual = bg.currentPosition
+                            posicaoMs = atual
+                            if (dur > 1000 && atual >= dur - 600) {
+                                acionarFimDoVideo()
+                            }
                         }
                     }
                 } else {
@@ -660,13 +697,17 @@ fun ReprodutorVideoAvancado(
                         val dur = vv.duration
                         if (dur > 0) duracaoMs = dur
                         if (vv.isPlaying) {
-                            posicaoMs = vv.currentPosition
+                            val atual = vv.currentPosition
+                            posicaoMs = atual
+                            if (dur > 1000 && atual >= dur - 600) {
+                                acionarFimDoVideo()
+                            }
                         }
                     }
                 }
             } catch (_: Exception) {
             }
-            delay(500)
+            delay(350)
         }
     }
 
@@ -693,6 +734,9 @@ fun ReprodutorVideoAvancado(
                         setOnPreparedListener { mp ->
                             mediaPlayerRef = mp
                             duracaoMs = duration.coerceAtLeast(1)
+                            if (velocidade != 1.0f) {
+                                aplicarVelocidadeNoPlayer(mp, velocidade, true)
+                            }
                             start()
                             tocando = true
                         }
@@ -713,7 +757,7 @@ fun ReprodutorVideoAvancado(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(arquivo, duracaoMs) {
+                .pointerInput(arquivo.absolutePath, duracaoMs) {
                     detectTapGestures(
                         onTap = { mostrarControles = !mostrarControles },
                         onDoubleTap = { offset ->
@@ -725,7 +769,7 @@ fun ReprodutorVideoAvancado(
                         }
                     )
                 }
-                .pointerInput(arquivo, duracaoMs) {
+                .pointerInput(arquivo.absolutePath, duracaoMs) {
                     detectDragGestures(
                         onDragStart = {
                             acumBrilho = 0f
@@ -964,7 +1008,10 @@ fun ReprodutorVideoAvancado(
                             Icon(Icons.Rounded.Forward10, contentDescription = "Avançar 10s", tint = Color.White)
                         }
                         if (proximoVideo != null) {
-                            IconButton(onClick = { onSelecionarVideo(proximoVideo) }) {
+                            IconButton(onClick = {
+                                pararAudioBackground()
+                                onSelecionarVideo(proximoVideo)
+                            }) {
                                 Icon(Icons.Rounded.SkipNext, contentDescription = "Próximo vídeo", tint = Color(0xFFBA68C8))
                             }
                         }
@@ -976,12 +1023,94 @@ fun ReprodutorVideoAvancado(
 }
 
 private enum class AbaEditorVideo(val rotulo: String, val icone: ImageVector) {
-    EDITOR("Editor", Icons.Rounded.ContentCut),
+    EDITOR("Cortar", Icons.Rounded.ContentCut),
     MUSICA("Música", Icons.Rounded.MusicNote),
     LEGENDAS("Legendas", Icons.Rounded.Title),
     PROPORCAO("Proporção", Icons.Rounded.Crop),
     AJUSTAR("Ajustar", Icons.Rounded.Tune),
     FILTROS("Filtros", Icons.Rounded.AutoAwesome)
+}
+
+private data class EstadoEdicaoVideo(
+    val inicioMs: Int,
+    val fimMs: Int,
+    val legenda: String,
+    val proporcao: String,
+    val filtro: String,
+    val brilho: Float,
+    val volume: Float
+)
+
+private fun cortarVideoReal(
+    origem: File,
+    destino: File,
+    inicioMs: Int,
+    fimMs: Int
+): Boolean {
+    var extractor: MediaExtractor? = null
+    var muxer: MediaMuxer? = null
+    return try {
+        val inicioUs = (inicioMs.coerceAtLeast(0)) * 1000L
+        val fimUs = (fimMs.coerceAtLeast(inicioMs + 500)) * 1000L
+
+        extractor = MediaExtractor().apply {
+            setDataSource(origem.absolutePath)
+        }
+        muxer = MediaMuxer(destino.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+
+        val trackMap = mutableMapOf<Int, Int>()
+        var maxBufferSize = 1024 * 256
+        for (i in 0 until extractor.trackCount) {
+            val format = extractor.getTrackFormat(i)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
+            if (mime.startsWith("video/") || mime.startsWith("audio/")) {
+                extractor.selectTrack(i)
+                val muxTrack = muxer.addTrack(format)
+                trackMap[i] = muxTrack
+                if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                    val size = format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
+                    if (size > maxBufferSize) maxBufferSize = size
+                }
+            }
+        }
+
+        if (trackMap.isEmpty()) return false
+
+        muxer.start()
+        extractor.seekTo(inicioUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        val buffer = ByteBuffer.allocate(maxBufferSize)
+        val bufferInfo = MediaCodec.BufferInfo()
+
+        while (true) {
+            bufferInfo.offset = 0
+            bufferInfo.size = extractor.readSampleData(buffer, 0)
+            if (bufferInfo.size < 0) break
+
+            val sampleTime = extractor.sampleTime
+            if (sampleTime > fimUs) break
+
+            val trackIndex = extractor.sampleTrackIndex
+            val dstTrack = trackMap[trackIndex]
+            if (dstTrack != null && sampleTime >= inicioUs) {
+                bufferInfo.presentationTimeUs = sampleTime - inicioUs
+                bufferInfo.flags = extractor.sampleFlags
+                muxer.writeSampleData(dstTrack, buffer, bufferInfo)
+            }
+            extractor.advance()
+        }
+
+        muxer.stop()
+        true
+    } catch (_: Exception) {
+        try {
+            if (destino.exists()) destino.delete()
+        } catch (_: Exception) {
+        }
+        false
+    } finally {
+        try { extractor?.release() } catch (_: Exception) {}
+        try { muxer?.release() } catch (_: Exception) {}
+    }
 }
 
 @Composable
@@ -992,34 +1121,63 @@ fun EditorVideoTela(
     onFechar: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val durSegura = duracaoMs.coerceAtLeast(1000)
+
     var abaAtiva by remember { mutableStateOf(AbaEditorVideo.EDITOR) }
-    var tempoAtualMs by remember { mutableIntStateOf(posicaoInicialMs.coerceIn(0, duracaoMs.coerceAtLeast(1))) }
+    var tempoAtualMs by remember { mutableIntStateOf(posicaoInicialMs.coerceIn(0, durSegura)) }
     var inicioCorteMs by remember { mutableIntStateOf(0) }
-    var fimCorteMs by remember { mutableIntStateOf(duracaoMs.coerceAtLeast(1000)) }
+    var fimCorteMs by remember { mutableIntStateOf(durSegura) }
     var legendaTexto by remember { mutableStateOf("") }
     var proporcaoLabel by remember { mutableStateOf("Original") }
     var filtroNome by remember { mutableStateOf("Original") }
     var brilhoEdicao by remember { mutableFloatStateOf(0f) }
     var volumeEdicao by remember { mutableFloatStateOf(1f) }
+    var salvando by remember { mutableStateOf(false) }
 
-    val historico = remember { mutableStateListOf<String>() }
-    val refeitos = remember { mutableStateListOf<String>() }
+    fun snapshotAtual() = EstadoEdicaoVideo(
+        inicioMs = inicioCorteMs,
+        fimMs = fimCorteMs,
+        legenda = legendaTexto,
+        proporcao = proporcaoLabel,
+        filtro = filtroNome,
+        brilho = brilhoEdicao,
+        volume = volumeEdicao
+    )
 
-    var quadroPreview by remember(arquivo) { mutableStateOf<Bitmap?>(null) }
-    var miniaturas by remember(arquivo) { mutableStateOf<List<Bitmap>>(emptyList()) }
+    fun aplicarSnapshot(estado: EstadoEdicaoVideo) {
+        inicioCorteMs = estado.inicioMs
+        fimCorteMs = estado.fimMs
+        legendaTexto = estado.legenda
+        proporcaoLabel = estado.proporcao
+        filtroNome = estado.filtro
+        brilhoEdicao = estado.brilho
+        volumeEdicao = estado.volume
+    }
 
-    LaunchedEffect(arquivo, tempoAtualMs) {
+    val desfazerPilha = remember { mutableStateListOf<EstadoEdicaoVideo>() }
+    val refazerPilha = remember { mutableStateListOf<EstadoEdicaoVideo>() }
+
+    fun registrarAlteracao(acao: () -> Unit) {
+        desfazerPilha.add(snapshotAtual())
+        refazerPilha.clear()
+        acao()
+    }
+
+    var quadroPreview by remember(arquivo.absolutePath) { mutableStateOf<Bitmap?>(null) }
+    var miniaturas by remember(arquivo.absolutePath) { mutableStateOf<List<Bitmap>>(emptyList()) }
+
+    LaunchedEffect(arquivo.absolutePath, tempoAtualMs) {
         withContext(Dispatchers.IO) {
             val retr = MediaMetadataRetriever()
             try {
                 retr.setDataSource(arquivo.absolutePath)
                 quadroPreview = retr.getFrameAtTime(tempoAtualMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
                 if (miniaturas.isEmpty()) {
-                    val durUs = (duracaoMs.coerceAtLeast(1000)) * 1000L
-                    val thumbs = (0..5).mapNotNull { i ->
-                        retr.getFrameAtTime((durUs * i) / 6L, MediaMetadataRetriever.OPTION_CLOSEST)
+                    val durUs = durSegura * 1000L
+                    miniaturas = (0..7).mapNotNull { i ->
+                        retr.getFrameAtTime((durUs * i) / 8L, MediaMetadataRetriever.OPTION_CLOSEST)
                     }
-                    miniaturas = thumbs
                 }
             } catch (_: Exception) {
             } finally {
@@ -1074,34 +1232,57 @@ fun EditorVideoTela(
                 fontWeight = FontWeight.SemiBold
             )
             Button(
+                enabled = !salvando,
                 onClick = {
-                    val pastaSaida = File(
-                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                        "ArquivosCapturas"
-                    )
-                    if (!pastaSaida.exists()) pastaSaida.mkdirs()
-                    val nome = "EDIT_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}.png"
-                    val destino = File(pastaSaida, nome)
-                    try {
-                        val bmp = quadroPreview
-                        if (bmp != null) {
-                            FileOutputStream(destino).use { out ->
-                                bmp.compress(Bitmap.CompressFormat.PNG, 95, out)
-                            }
+                    salvando = true
+                    scope.launch {
+                        val pastaSaida = File(
+                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                            "ArquivosEditados"
+                        )
+                        if (!pastaSaida.exists()) pastaSaida.mkdirs()
+                        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+                        val destinoVideo = File(pastaSaida, "CORTADO_$stamp.mp4")
+
+                        val cortou = withContext(Dispatchers.IO) {
+                            cortarVideoReal(arquivo, destinoVideo, inicioCorteMs, fimCorteMs)
                         }
-                        Toast.makeText(
-                            context,
-                            "Edição salva (${formatarTempo(inicioCorteMs)} - ${formatarTempo(fimCorteMs)}) em $nome",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        onFechar()
-                    } catch (_: Exception) {
-                        Toast.makeText(context, "Erro ao salvar edição", Toast.LENGTH_SHORT).show()
+
+                        if (!cortou) {
+                            val pastaImg = File(
+                                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                                "ArquivosCapturas"
+                            )
+                            if (!pastaImg.exists()) pastaImg.mkdirs()
+                            val destinoImg = File(pastaImg, "QUADRO_$stamp.png")
+                            withContext(Dispatchers.IO) {
+                                quadroPreview?.let { bmp ->
+                                    FileOutputStream(destinoImg).use { out ->
+                                        bmp.compress(Bitmap.CompressFormat.PNG, 95, out)
+                                    }
+                                }
+                            }
+                            salvando = false
+                            Toast.makeText(
+                                context,
+                                "Formato não suporta corte direto; quadro salvo em Pictures/ArquivosCapturas/${destinoImg.name}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            onFechar()
+                        } else {
+                            salvando = false
+                            Toast.makeText(
+                                context,
+                                "Vídeo cortado (${formatarTempo(inicioCorteMs)} - ${formatarTempo(fimCorteMs)}) salvo em Movies/ArquivosEditados/${destinoVideo.name}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            onFechar()
+                        }
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFBA68C8))
             ) {
-                Text("Salvar", color = Color.White, fontWeight = FontWeight.Bold)
+                Text(if (salvando) "Salvando..." else "Salvar", color = Color.White, fontWeight = FontWeight.Bold)
             }
         }
 
@@ -1159,31 +1340,39 @@ fun EditorVideoTela(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "${formatarTempo(tempoAtualMs)}  |  ${formatarTempo(duracaoMs)}",
+                text = "${formatarTempo(tempoAtualMs)}  |  Corte: ${formatarTempo(inicioCorteMs)} - ${formatarTempo(fimCorteMs)}",
                 color = Color.White,
-                fontSize = 13.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Medium
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 IconButton(
                     onClick = {
-                        if (historico.isNotEmpty()) {
-                            refeitos.add(historico.removeAt(historico.lastIndex))
-                            Toast.makeText(context, "Desfeito", Toast.LENGTH_SHORT).show()
+                        if (desfazerPilha.isNotEmpty()) {
+                            refazerPilha.add(snapshotAtual())
+                            aplicarSnapshot(desfazerPilha.removeAt(desfazerPilha.lastIndex))
                         }
                     }
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Desfazer", tint = Color.White)
+                    Icon(
+                        Icons.AutoMirrored.Rounded.Undo,
+                        contentDescription = "Desfazer",
+                        tint = if (desfazerPilha.isNotEmpty()) Color.White else Color.DarkGray
+                    )
                 }
                 IconButton(
                     onClick = {
-                        if (refeitos.isNotEmpty()) {
-                            historico.add(refeitos.removeAt(refeitos.lastIndex))
-                            Toast.makeText(context, "Refeito", Toast.LENGTH_SHORT).show()
+                        if (refazerPilha.isNotEmpty()) {
+                            desfazerPilha.add(snapshotAtual())
+                            aplicarSnapshot(refazerPilha.removeAt(refazerPilha.lastIndex))
                         }
                     }
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.Redo, contentDescription = "Refazer", tint = Color.White)
+                    Icon(
+                        Icons.AutoMirrored.Rounded.Redo,
+                        contentDescription = "Refazer",
+                        tint = if (refazerPilha.isNotEmpty()) Color.White else Color.DarkGray
+                    )
                 }
             }
         }
@@ -1206,7 +1395,7 @@ fun EditorVideoTela(
             ) {
                 if (miniaturas.isNotEmpty()) {
                     miniaturas.forEachIndexed { idx, bmp ->
-                        val alvoMs = ((duracaoMs.coerceAtLeast(1000)) * idx) / miniaturas.size.coerceAtLeast(1)
+                        val alvoMs = (durSegura * idx) / miniaturas.size.coerceAtLeast(1)
                         Image(
                             bitmap = bmp.asImageBitmap(),
                             contentDescription = null,
@@ -1232,13 +1421,14 @@ fun EditorVideoTela(
                     .clip(RoundedCornerShape(10.dp))
                     .background(Color.White)
                     .clickable {
-                        inicioCorteMs = tempoAtualMs
-                        historico.add("Corte em ${formatarTempo(tempoAtualMs)}")
-                        Toast.makeText(context, "Ponto de corte marcado em ${formatarTempo(tempoAtualMs)}", Toast.LENGTH_SHORT).show()
+                        registrarAlteracao {
+                            inicioCorteMs = tempoAtualMs.coerceIn(0, (fimCorteMs - 500).coerceAtLeast(0))
+                        }
+                        Toast.makeText(context, "Início do corte em ${formatarTempo(inicioCorteMs)}", Toast.LENGTH_SHORT).show()
                     },
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Marcar corte", tint = Color.Black)
+                Icon(Icons.Rounded.Add, contentDescription = "Definir início do corte", tint = Color.Black)
             }
         }
 
@@ -1251,24 +1441,60 @@ fun EditorVideoTela(
         ) {
             when (abaAtiva) {
                 AbaEditorVideo.EDITOR -> {
-                    Text("Cortar intervalo: ${formatarTempo(inicioCorteMs)} - ${formatarTempo(fimCorteMs)}", color = Color(0xFFD0D0D8), fontSize = 12.sp)
-                    Slider(
-                        value = tempoAtualMs.toFloat().coerceIn(0f, duracaoMs.coerceAtLeast(1).toFloat()),
-                        onValueChange = {
-                            tempoAtualMs = it.toInt()
-                            fimCorteMs = tempoAtualMs.coerceAtLeast(inicioCorteMs + 500)
-                        },
-                        valueRange = 0f..duracaoMs.coerceAtLeast(1).toFloat()
+                    Text(
+                        text = "Posição: ${formatarTempo(tempoAtualMs)} | Duração do corte: ${formatarTempo((fimCorteMs - inicioCorteMs).coerceAtLeast(0))}",
+                        color = Color(0xFFD0D0D8),
+                        fontSize = 12.sp
                     )
+                    Slider(
+                        value = tempoAtualMs.toFloat().coerceIn(0f, durSegura.toFloat()),
+                        onValueChange = { tempoAtualMs = it.toInt() },
+                        valueRange = 0f..durSegura.toFloat()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                registrarAlteracao {
+                                    inicioCorteMs = tempoAtualMs.coerceIn(0, (fimCorteMs - 500).coerceAtLeast(0))
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text("Início: ${formatarTempo(inicioCorteMs)}", fontSize = 11.sp, color = Color.White)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                registrarAlteracao {
+                                    fimCorteMs = tempoAtualMs.coerceIn((inicioCorteMs + 500).coerceAtMost(durSegura), durSegura)
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text("Fim: ${formatarTempo(fimCorteMs)}", fontSize = 11.sp, color = Color.White)
+                        }
+                    }
                 }
                 AbaEditorVideo.MUSICA -> {
                     Text("Volume da faixa: ${(volumeEdicao * 100).toInt()}%", color = Color(0xFFD0D0D8), fontSize = 12.sp)
-                    Slider(value = volumeEdicao, onValueChange = { volumeEdicao = it }, valueRange = 0f..1.5f)
+                    Slider(
+                        value = volumeEdicao,
+                        onValueChange = { novoVol ->
+                            registrarAlteracao { volumeEdicao = novoVol }
+                        },
+                        valueRange = 0f..1.5f
+                    )
                 }
                 AbaEditorVideo.LEGENDAS -> {
                     OutlinedTextField(
                         value = legendaTexto,
-                        onValueChange = { legendaTexto = it },
+                        onValueChange = { novoTexto ->
+                            registrarAlteracao { legendaTexto = novoTexto }
+                        },
                         placeholder = { Text("Digite a legenda do vídeo...") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -1279,7 +1505,7 @@ fun EditorVideoTela(
                         listOf("Original", "16:9", "9:16", "1:1", "4:3").forEach { prop ->
                             FilterChip(
                                 selected = proporcaoLabel == prop,
-                                onClick = { proporcaoLabel = prop },
+                                onClick = { registrarAlteracao { proporcaoLabel = prop } },
                                 label = { Text(prop, fontSize = 12.sp) }
                             )
                         }
@@ -1287,14 +1513,20 @@ fun EditorVideoTela(
                 }
                 AbaEditorVideo.AJUSTAR -> {
                     Text("Exposição / Brilho: ${(brilhoEdicao * 100).toInt()}%", color = Color(0xFFD0D0D8), fontSize = 12.sp)
-                    Slider(value = brilhoEdicao, onValueChange = { brilhoEdicao = it }, valueRange = -1f..1f)
+                    Slider(
+                        value = brilhoEdicao,
+                        onValueChange = { novoBrilho ->
+                            registrarAlteracao { brilhoEdicao = novoBrilho }
+                        },
+                        valueRange = -1f..1f
+                    )
                 }
                 AbaEditorVideo.FILTROS -> {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("Original", "P&B", "Sépia", "Vívido").forEach { f ->
                             FilterChip(
                                 selected = filtroNome == f,
-                                onClick = { filtroNome = f },
+                                onClick = { registrarAlteracao { filtroNome = f } },
                                 label = { Text(f, fontSize = 12.sp) }
                             )
                         }
@@ -1901,21 +2133,58 @@ fun TelaInicial(
 }
 
 @Composable
-private fun MiniaturaVideo(file: File, modifier: Modifier = Modifier) {
+private fun MiniaturaArquivo(file: File, modifier: Modifier = Modifier) {
+    val ext = file.extension.lowercase()
     var thumb by remember(file.absolutePath) { mutableStateOf<ImageBitmap?>(null) }
 
     LaunchedEffect(file.absolutePath) {
         thumb = withContext(Dispatchers.IO) {
-            val retr = MediaMetadataRetriever()
             try {
-                retr.setDataSource(file.absolutePath)
-                val bmp = retr.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST)
-                    ?: retr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST)
-                bmp?.asImageBitmap()
+                when {
+                    ext in EXTENSOES_VIDEO -> {
+                        val retr = MediaMetadataRetriever()
+                        try {
+                            retr.setDataSource(file.absolutePath)
+                            val bmp = retr.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                                ?: retr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST)
+                            bmp?.asImageBitmap()
+                        } finally {
+                            try { retr.release() } catch (_: Exception) {}
+                        }
+                    }
+                    ext in EXTENSOES_IMAGEM -> {
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeFile(file.absolutePath, bounds)
+                        var sample = 1
+                        while (bounds.outWidth / sample > 240 || bounds.outHeight / sample > 240) {
+                            sample *= 2
+                        }
+                        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                        BitmapFactory.decodeFile(file.absolutePath, opts)?.asImageBitmap()
+                    }
+                    ext == "pdf" -> {
+                        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                        val renderer = PdfRenderer(pfd)
+                        try {
+                            if (renderer.pageCount > 0) {
+                                val page = renderer.openPage(0)
+                                val w = (page.width / 2).coerceAtLeast(120)
+                                val h = (page.height / 2).coerceAtLeast(160)
+                                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                bmp.eraseColor(android.graphics.Color.WHITE)
+                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                page.close()
+                                bmp.asImageBitmap()
+                            } else null
+                        } finally {
+                            renderer.close()
+                            pfd.close()
+                        }
+                    }
+                    else -> null
+                }
             } catch (_: Exception) {
                 null
-            } finally {
-                try { retr.release() } catch (_: Exception) {}
             }
         }
     }
@@ -1923,7 +2192,15 @@ private fun MiniaturaVideo(file: File, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xFF1A1A22)),
+            .background(
+                when {
+                    ext in EXTENSOES_AUDIO -> Color(0xFF21263B)
+                    ext == "pdf" -> Color(0xFF382622)
+                    ext in EXTENSOES_IMAGEM -> Color(0xFF381C29)
+                    ext in EXTENSOES_VIDEO -> Color(0xFF2C1D38)
+                    else -> Color(0xFF1A1A22)
+                }
+            ),
         contentAlignment = Alignment.Center
     ) {
         if (thumb != null) {
@@ -1933,28 +2210,48 @@ private fun MiniaturaVideo(file: File, modifier: Modifier = Modifier) {
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(3.dp)
-                    .size(18.dp)
-                    .background(Color(0xB3000000), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.PlayArrow,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(12.dp)
-                )
+            if (ext in EXTENSOES_VIDEO) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(3.dp)
+                        .size(18.dp)
+                        .background(Color(0xB3000000), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
             }
         } else {
             Icon(
-                imageVector = Icons.Rounded.PlayCircle,
+                imageVector = iconeParaArquivo(file),
                 contentDescription = null,
-                tint = Color(0xFFBA68C8),
+                tint = corParaArquivo(file),
                 modifier = Modifier.size(28.dp)
             )
+            if (ext in EXTENSOES_AUDIO || ext == "pdf" || ext in EXTENSOES_TEXTO) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(Color(0xAA0A0A0C))
+                        .padding(vertical = 1.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = ext.uppercase(),
+                        color = Color.White,
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
         }
     }
 }
@@ -2037,7 +2334,6 @@ fun TelaExplorador(
             ) {
                 items(itens) { item ->
                     val isDir = item.isDirectory
-                    val ehVideo = !isDir && item.extension.lowercase() in EXTENSOES_VIDEO
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2056,21 +2352,21 @@ fun TelaExplorador(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = if (colunas == 1) Arrangement.Start else Arrangement.Center
                         ) {
-                            if (ehVideo) {
+                            if (!isDir) {
                                 val tamThumb = when {
                                     colunas == 1 -> 48.dp
                                     colunas >= 5 -> 54.dp
                                     else -> 68.dp
                                 }
-                                MiniaturaVideo(
+                                MiniaturaArquivo(
                                     file = item,
                                     modifier = Modifier.size(tamThumb)
                                 )
                             } else {
                                 Icon(
-                                    imageVector = if (isDir) Icons.Rounded.Folder else iconeParaArquivo(item),
+                                    imageVector = Icons.Rounded.Folder,
                                     contentDescription = null,
-                                    tint = if (isDir) Color(0xFFFFC107) else corParaArquivo(item),
+                                    tint = Color(0xFFFFC107),
                                     modifier = Modifier.size(
                                         when {
                                             colunas == 1 -> 36.dp
