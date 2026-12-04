@@ -787,7 +787,8 @@ fun TelaLixeira(
                 contentPadding = PaddingValues(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(itens, key = { it.absolutePath }) { item ->
+             items(count = itens.size, key = { index -> itens[index].absolutePath }) { index ->
+    val item = itens[index]
                     val marcado = item.absolutePath in selecionados
                     val nomeLimpo = item.name.substringAfter("_", item.name)
                     Row(
@@ -901,7 +902,7 @@ fun TelaExploradorOtg(
                 contentPadding = PaddingValues(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-              items(filhos.size) { index -> val doc: DocumentFile = filhos[index]
+           items(items = filhos, key = { it.uri.toString() }) { doc ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
