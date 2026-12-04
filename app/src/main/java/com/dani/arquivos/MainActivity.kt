@@ -901,7 +901,7 @@ fun TelaExploradorOtg(
                 contentPadding = PaddingValues(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(filhos, key = { it.uri.toString() }) { doc ->
+              items(filhos.size) { index -> val doc: DocumentFile = filhos[index]
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
