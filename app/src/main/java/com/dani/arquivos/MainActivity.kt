@@ -79,7 +79,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
-import androidx.documentfile.provider.DocumentFile
+// import androidx.documentfile.provider.DocumentFile
+import android.provider.DocumentsContract
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
@@ -842,6 +843,15 @@ fun TelaLixeira(
     }
 }
 
+data class ItemOtg(
+    val uri: Uri,
+    val documentId: String,
+    val nome: String,
+    val mimeType: String?,
+    val tamanho: Long,
+    val ePasta: Boolean
+)
+
 @Composable
 fun TelaExploradorOtg(
     arvoreUri: Uri,
@@ -849,14 +859,56 @@ fun TelaExploradorOtg(
     onVoltar: () -> Unit
 ) {
     val context = LocalContext.current
-    var pastaAtualDoc by remember(arvoreUri) {
-        mutableStateOf<DocumentFile?>(DocumentFile.fromTreeUri(context, arvoreUri))
+    val contentResolver = context.contentResolver
+
+    val raizDocId = remember(arvoreUri) {
+        DocumentsContract.getTreeDocumentId(arvoreUri)
     }
+    var pastaAtualId by remember(arvoreUri) { mutableStateOf(raizDocId) }
+    var historicoPastas by remember(arvoreUri) { mutableStateOf(listOf(raizDocId)) }
     var tick by remember { mutableIntStateOf(0) }
-    val filhos = remember(pastaAtualDoc, tick) {
-        pastaAtualDoc?.listFiles()
-            ?.sortedWith(compareBy<DocumentFile> { !it.isDirectory }.thenBy { (it.name ?: "").lowercase() })
-            ?: emptyList()
+
+    val filhos = remember(arvoreUri, pastaAtualId, tick) {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(arvoreUri, pastaAtualId)
+        val lista = mutableListOf<ItemOtg>()
+        val projecao = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE
+        )
+
+        try {
+            contentResolver.query(childrenUri, projecao, null, null, null)?.use { cursor ->
+                val idxId = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val idxNome = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val idxMime = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val idxTamanho = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
+
+                while (cursor.moveToNext()) {
+                    val docId = cursor.getString(idxId) ?: continue
+                    val nome = cursor.getString(idxNome) ?: "Sem nome"
+                    val mime = cursor.getString(idxMime)
+                    val tamanho = if (cursor.isNull(idxTamanho)) 0L else cursor.getLong(idxTamanho)
+                    val ePasta = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                    val itemUri = DocumentsContract.buildDocumentUriUsingTree(arvoreUri, docId)
+
+                    lista.add(
+                        ItemOtg(
+                            uri = itemUri,
+                            documentId = docId,
+                            nome = nome,
+                            mimeType = mime,
+                            tamanho = tamanho,
+                            ePasta = ePasta
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        lista.sortedWith(compareBy<ItemOtg> { !it.ePasta }.thenBy { it.nome.lowercase() })
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -868,23 +920,32 @@ fun TelaExploradorOtg(
         ) {
             IconButton(
                 onClick = {
-                    val pai = pastaAtualDoc?.parentFile
-                    if (pai != null && pai.canRead()) pastaAtualDoc = pai else onVoltar()
+                    if (historicoPastas.size > 1) {
+                        val novoHistorico = historicoPastas.dropLast(1)
+                        historicoPastas = novoHistorico
+                        pastaAtualId = novoHistorico.last()
+                    } else {
+                        onVoltar()
+                    }
                 }
             ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Voltar", tint = Color.White)
+                Icon(Icons.Rounded.ArrowBack, contentDescription = "Voltar", tint = Color.White)
             }
+
             Text(
-                text = pastaAtualDoc?.name ?: "Pen drive OTG",
+                text = if (pastaAtualId == raizDocId) "Armazenamento OTG" else "Pasta OTG",
                 color = Color.White,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            TextButton(onClick = onTrocarOtg) {
-                Text("Trocar OTG", color = Color(0xFF4DB6AC), fontSize = 12.sp)
+
+            IconButton(onClick = { tick++ }) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "Atualizar", tint = Color.White)
+            }
+
+            IconButton(onClick = onTrocarOtg) {
+                Icon(Icons.Rounded.Usb, contentDescription = "Trocar OTG", tint = Color(0xFF4DB6AC))
             }
         }
 
@@ -902,24 +963,29 @@ fun TelaExploradorOtg(
                 contentPadding = PaddingValues(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-           items(items = filhos, key = { it.uri.toString() }) { doc ->
+                items(items = filhos, key = { it.documentId }) { item ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .background(Color(0xFF1A1A1E))
                             .clickable {
-                                if (doc.isDirectory) {
-                                    pastaAtualDoc = doc
+                                if (item.ePasta) {
+                                    historicoPastas = historicoPastas + item.documentId
+                                    pastaAtualId = item.documentId
                                 } else {
                                     try {
                                         val intent = Intent(Intent.ACTION_VIEW).apply {
-                                            setDataAndType(doc.uri, doc.type ?: "*/*")
+                                            setDataAndType(item.uri, item.mimeType ?: "*/*")
                                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         }
                                         context.startActivity(Intent.createChooser(intent, "Abrir arquivo OTG"))
                                     } catch (_: Exception) {
-                                        Toast.makeText(context, "Não foi possível abrir ${doc.name}", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(
+                                            context,
+                                            "Não foi possível abrir ${item.nome}",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
                                     }
                                 }
                             }
@@ -927,29 +993,34 @@ fun TelaExploradorOtg(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            imageVector = if (doc.isDirectory) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
+                            imageVector = if (item.ePasta) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
                             contentDescription = null,
-                            tint = if (doc.isDirectory) Color(0xFFFFC107) else Color(0xFF4DB6AC),
+                            tint = if (item.ePasta) Color(0xFFFFC107) else Color(0xFF4DB6AC),
                             modifier = Modifier.size(28.dp)
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = doc.name ?: "Sem nome",
+                                text = item.nome,
                                 color = Color.White,
                                 fontSize = 14.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            if (!doc.isDirectory) {
+                            if (!item.ePasta) {
                                 Text(
-                                    text = formatarTamanho(doc.length()),
+                                    text = formatarTamanho(item.tamanho),
                                     color = Color(0xFF9E9EA8),
                                     fontSize = 11.sp
                                 )
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
                 }
             }
         }
