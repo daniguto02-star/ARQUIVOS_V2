@@ -963,7 +963,8 @@ fun TelaExploradorOtg(
                 contentPadding = PaddingValues(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(items = filhos, key = { it.documentId }) { item ->
+                items(count = filhos.size, key = { index -> filhos[index].documentId }) { index ->
+    val item = filhos[index]
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1021,11 +1022,7 @@ fun TelaExploradorOtg(
         }
     }
 }
-                }
-            }
-        }
-    }
-}
+  
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
